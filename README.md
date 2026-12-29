@@ -18,7 +18,7 @@ that you need.
 | | State | |
 |---|---|---|
 | LAN, web UI | works | tried on one socket. The other three: not tried |
-| NAT | works with plain IPv4 | 920 Mbit/s in software, 936 in hardware without load on the CPU (the default). One connection, one socket. PPPoE, VLAN tags and IPv6: never tried on the router, corrected on a PC only (patches 0032 to 0034). Switch hardware NAT off for those, and for an MTU below 1500 |
+| NAT | works | 920 Mbit/s in software, 936 in hardware without load on the CPU (the default). One connection, one socket. With a VLAN tag, PPPoE and both, IPv4 and IPv6: 930 Mbit/s in hardware each way (2026-12-29); in v2026.12.1 UDP uploads into PPPoE stay with the CPU, 317 to 527. Switch hardware NAT off for an MTU that is set below 1500 by hand |
 | Heat | it runs warm | CPU 71 °C idle. WiFi chip 84 to 86 °C with both bands sending, 95 to 100 °C during fast downloads on 5 GHz (critical from 110 °C). The driver asks the WiFi chip to protect itself at 120 °C (read in its code, never seen). Nothing slows the CPU down or switches it off |
 | WiFi | works | one phone about 1 m away: 5 GHz 290 to 540 Mbit/s down, 450 to 720 up, 2.4 GHz 120 to 130 down, 70 to 130 up. No long run, no second device |
 | Keeping settings, upgrades | works | ten restarts, three crashes, upgrades with and without settings (2026-12-29). A start and an upgrade cut off by a hard reset ended in stock. With a power cut in their place: on a PC only, see the [end of step 6](notes/way-back.md#an-image-that-may-write-the-flash) |
@@ -278,7 +278,7 @@ WiFi on in the setup page.
   [the order](notes/parity.md#the-cable-of-the-providers-box). **Take that cable out before every
   restart, and when nobody is near**: in stock the socket belongs to the LAN, and stock would give
   out addresses in the other box's network. *(Tried on a PC only.)*
-- **PPPoE, a VLAN tag, IPv6 or an MTU below 1500**: switch hardware NAT off, in the setup page under
+- **An MTU below 1500 that you set by hand** (not PPPoE, that is fine): switch hardware NAT off, in the setup page under
   "Performance", or later in Settings, Internet, Advanced, Flow Offloading: "Software", "Save", then
   "Save & Apply". The setup page says that this takes effect at the next restart. So restart once
   after "Apply settings", wait for `works and stays`, and only then plug in the cable of the other

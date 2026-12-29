@@ -630,14 +630,32 @@ Confirmed on the router, 2026-12-27, with patch 0014. It works when
   | 1 connection | 937 | 928 to 938 | 907 to 919 | 891 to 916 |
   | 8 connections | 929 | 926 | 642 and 650 | 628 and 631 |
 
-- Not tried on the router: IPv6, PPPoE, VLANs, a WAN on another socket (no second cable
-  on 2026-12-27).
+- Not tried on the router: a WAN on another socket (no second cable).
 
 #### IPv6, PPPoE and VLAN tags (patches 0032 to 0034)
 
-**The release has these patches, and plain IPv4 runs with them as before. IPv6, PPPoE and
-VLAN tags have not been tried on the router yet.** `tools/nat-test.sh` is ready to measure
-them there.
+**Confirmed on the router, 2026-12-29**, with the files of v2026.12.1 and `tools/nat-test.sh`, one
+cable, the Mac as provider and as computer: VLAN 100, PPPoE, and both, each with IPv4 and IPv6.
+Every TCP case had 930 Mbit/s (all that was sent), no packet lost or wrong, the CPU at 0 to 4 %,
+both ways of the connection in hardware. UDP from the provider: the same. UDP to the provider: the
+same with a VLAN tag; into PPPoE, where it stays in software, 317 to 527 Mbit/s with the CPU at 95 to
+97 %. Fragments, IP options and a missing UDP checksum came through whole. Plain IPv6 needs the
+second cable and was not measured.
+
+**The length limit, confirmed the same day** (`nat-test.sh limits`): of the seven only number 1
+counts, both ways. It compares the IP packet plus 14 bytes, plus 22 into PPPoE; a VLAN tag is not
+counted. Longer packets go to the CPU, none was lost. `PPE_MTU_DRP` holds 0. With limit 1 at 1514
+(set by hand) and UDP allowed, all PPPoE cases had 930 Mbit/s, and packets that are too long were
+split or answered with "too big, 1492". Our driver sets 1538: too wide for UDP into PPPoE.
+
+**Full-size frames with a VLAN tag (1518 bytes) did not reach the test program**, with hardware NAT
+or without. The Mac's network adapter counted 1.4 million receive errors in that case, so the router
+sends them. The other way, from the Mac to the router, is likely the adapter too; not proven. The
+figures above with a tag are therefore from packets of 1496 bytes, 1488 with PPPoE.
+
+**Hardware NAT goes off by itself after a crash or a forced restart** (`/etc/econet-ppe`), as
+intended. Seen on 2026-12-29 after our own `sysrq b`. Only `on` in that file and a restart of
+`mt41p-hwnat` brings it back.
 
 Where a connection goes with these patches, as the driver's test on the PC shows it
 (2026-12-28):
@@ -697,8 +715,6 @@ provider for a test has to answer TCP, if only with a refusal.
 
 Guesses, to be measured:
 
-- **IPv6 with entries of 80 bytes.** The layout comes from a public driver for
-  another router with this chip, where it was measured. Stock does not use it here.
 - **The length limit.** The PPE has seven limits (0x1fb50f04 on, 16 bits each). Stock
   writes 2000, 2004 up to 2024, sets them by the port a frame leaves through, and
   calls them by VLAN layer in its own listing. Our driver sets number 1 to 1534. What

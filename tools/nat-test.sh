@@ -43,13 +43,16 @@
 #   VLAN      the provider's tag (default 100), or "outer,inner"
 #   RATE      Mbit/s of IP packets each way (default 930)
 #   SECS      seconds of each measurement (default 6)
+#   SIZE      bytes of each IP packet in "cases" (default: the largest that fits). Some
+#             network adapters lose the largest frames with a tag: then 4 less, 1496,
+#             and 1488 with PPPoE and a tag
 #   SOFTWARE  yes: each case also with the hardware NAT switched off
 set -euo pipefail
 TOP=$(cd "$(dirname "$0")/.." && pwd)
 HERE=$TOP/tools/nat-test
 ROUTER=${ROUTER:-$TOP/backups/router/r}
 WATCH_FROM=${WATCH_FROM:-${MAC:-$(sed -n 's/.* -J \([^ ]*\) .*/\1/p' "$ROUTER" 2>/dev/null | head -n 1)}}
-WAN=${WAN:-lan4} VLAN=${VLAN:-100} RATE=${RATE:-930} SECS=${SECS:-6} SOFTWARE=${SOFTWARE:-}
+WAN=${WAN:-lan4} VLAN=${VLAN:-100} RATE=${RATE:-930} SECS=${SECS:-6} SOFTWARE=${SOFTWARE:-} SIZE=${SIZE:-}
 DIR=/tmp/nat-test	# on the computer
 CASES=(v4 v6 vlan-v4 vlan-v6 pppoe-v4 pppoe-v6 vlan-pppoe-v4 vlan-pppoe-v6)
 WAYS=(plain vlan pppoe vlan-pppoe)
@@ -123,7 +126,7 @@ near_socket() {
 # measure <4|6> <warm> <secs> <words>: a run, and what the router does meanwhile
 measure() {
 	local fam=$1 warm=$2 secs=$3; shift 3
-	ends run "$words ip=$fam warm=$warm secs=$secs $*" > "$T/run" 2>&1 &
+	ends run "$words ip=$fam warm=$warm secs=$secs ${SIZE:+size=$SIZE }$*" > "$T/run" 2>&1 &
 	local run=$!
 	# half a second for its start, and the look has to end before the run does
 	sleep "$(awk "BEGIN { print $warm + 0.7 }")"

@@ -1,0 +1,85 @@
+From be3d479a4283aaf45dc74e48a8f587068f3ec919 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Tue, 29 Dec 2026 13:40:20 +0530
+Subject: [PATCH] airoha: en7523: hardware NAT: the length limit as measured
+
+UDP into PPPoE goes through the hardware too. With the old limit packets of 1493
+to 1500 bytes would have been too long, so it was left to the CPU: 317 to 527
+Mbit/s. With this limit, set by hand on the router: 930, and longer packets are
+split or answered with "too big".
+
+The numbers are measured on the router, this patch itself has not run there yet.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ...roha-en7523-length-limit-as-measured.patch | 58 +++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/948-04-net-airoha-en7523-length-limit-as-measured.patch
+
+diff --git a/target/linux/airoha/patches-6.18/948-04-net-airoha-en7523-length-limit-as-measured.patch b/target/linux/airoha/patches-6.18/948-04-net-airoha-en7523-length-limit-as-measured.patch
+new file mode 100644
+index 0000000..f0419c9
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/948-04-net-airoha-en7523-length-limit-as-measured.patch
+@@ -0,0 +1,58 @@
++Subject: [PATCH] net: airoha: en7523: the length limit of the PPE, as measured
++
++Measured on a GX Group MT41P, 2026-12-29: the limit that counts is number 1. It
++compares the IP packet plus 14 bytes, and 22 when the frame leaves with PPPoE. A
++VLAN tag is not counted. Longer packets go to the CPU, none was lost.
++
++So the largest MTU plus 14 is right for all of them: 1500 bytes pass, and into
++PPPoE 1492. The kernel splits the longer ones or answers "too big". With that,
++UDP into PPPoE can go through the hardware too: 930 Mbit/s instead of 317 to 527.
++ppe_pppoe_udp=0 leaves it to the kernel as before.
++
++A WAN whose MTU is set lower than that by hand is not covered.
++
++---
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -34,9 +34,9 @@ MODULE_PARM_DESC(ppe, "EN7523: hardware
++ static bool airoha_ppe_wifi_wanted;
++ static struct airoha_ppe *airoha_ppe_running; /* under flow_offload_mutex */
++ 
++-static bool airoha_ppe_pppoe_udp;
+++static bool airoha_ppe_pppoe_udp = true;
++ module_param_named(ppe_pppoe_udp, airoha_ppe_pppoe_udp, bool, 0644);
++-MODULE_PARM_DESC(ppe_pppoe_udp, "EN7523: hardware NAT also for UDP into PPPoE, packets over 1492 bytes go out too long");
+++MODULE_PARM_DESC(ppe_pppoe_udp, "EN7523: hardware NAT also for UDP into PPPoE, on by default");
++ 
++ static const struct rhashtable_params airoha_flow_table_params = {
++ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
++@@ -195,11 +195,12 @@ void airoha_ppe_set_xmit_frame_size(stru
++ 		if (netif_running(netdev))
++ 			len = max_t(u32, len, netdev->mtu);
++ 	}
++-	/* The EN7523 measures the whole frame. With less, every full-size frame
++-	 * that leaves with VLAN tags or PPPoE goes to the CPU.
+++	/* Measured: the EN7523 counts the IP packet, 14 bytes, and 8 more when it
+++	 * leaves with PPPoE, but no VLAN tag. So 1500 bytes fit, and 1492 into
+++	 * PPPoE. Longer packets go to the CPU.
++ 	 */
++ 	if (airoha_is(eth, en7523))
++-		len += ETH_HLEN + 2 * VLAN_HLEN + PPPOE_SES_HLEN + ETH_FCS_LEN;
+++		len = min_t(u32, len, ETH_DATA_LEN) + ETH_HLEN;
++ 	else
++ 		len += VLAN_ETH_HLEN;
++ 
++@@ -1940,10 +1941,9 @@ static int airoha_ppe_flow_offload_repla
++ 		}
++ 	}
++ 
++-	/* 1492 bytes fit into PPPoE. The limit of the PPE is wide enough for
++-	 * 1500, so it would send the longer ones too, as far as is known. The
++-	 * kernel splits them or answers "too big". For TCP the firewall has set
++-	 * the size of the segments.
+++	/* 1492 bytes fit into PPPoE. The limit of the PPE lets longer packets go
+++	 * to the kernel, which splits them or answers "too big". This is the
+++	 * switch to leave all but TCP to the kernel.
++ 	 */
++ 	if (airoha_is(eth, en7523) && data.pppoe.num &&
++ 	    l4proto != IPPROTO_TCP && !READ_ONCE(airoha_ppe_pppoe_udp))
+-- 
+2.56.1
+
