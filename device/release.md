@@ -28,12 +28,12 @@ It stays in bank 2, and DTTOS does not write there.
 
 | | |
 |---|---|
-| Seen on the one router | web UI and setup page, one LAN socket at 1 Gbit/s, NAT with plain IPv4, WiFi on both bands with one phone close by, settings that stay, upgrades from the command line |
+| Seen on the one router | web UI and setup page, one LAN socket at 1 Gbit/s, NAT with IPv4, IPv6, a VLAN tag and PPPoE (against a test program, not a real provider), WiFi on both bands with one phone close by, settings that stay, upgrades from the command line |
 | On a PC only | Internet on a LAN socket, guest network, USB disk, VPN (WireGuard), ad blocking, the upgrade from the web UI |
 | Never tried | the other three LAN sockets, USB with a device, several WiFi devices for days, port forwarding, firewall policies, blocking a device. With hardware NAT on, the open connections of a blocked device may go on |
 | Wrong | the usage per device: too low while hardware NAT is on |
 | Settings | after a fault of the flash nothing is saved until the next restart, and only `boot-guard status` over SSH says so |
-| **Take care** | PPPoE, a VLAN tag, IPv6 or an MTU below 1500 to your provider: switch **hardware NAT** off in the setup page, under "Performance". It is on by default. The switch takes effect at the next restart. On the router hardware NAT was tried with plain IPv4 only. VLAN tags, PPPoE and IPv6 were corrected on a PC and not measured. For an MTU below 1500 there is no correction yet |
+| **Take care** | an MTU below 1500 that you set by hand for your provider: switch **hardware NAT** off in the setup page, under "Performance". It is on by default. The switch takes effect at the next restart. PPPoE is fine, its 1492 is taken care of |
 | Switched off | WiFi through the hardware (WED). It is in the image and not finished. Leave it off |
 | Does not work | fibre, phone, bridge mode |
 

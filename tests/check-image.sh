@@ -268,6 +268,8 @@ places() {
 	"$CHECK" ${4:-} new.itb r.sq "$CONFIG" > out 2>&1 && grep -q "^$2" out && echo "ok    $1" ||
 		{ echo "FAIL  $1"; grep -E '^BAD|PC: files' out; FAILED=1; }
 }
+# an image that was built below a home folder names it in the list of packages
+sed -i -E 's,/(home|Users)/[^/]+/,/src/,g' root/lib/apk/db/installed
 places "a folder of GitHub's in a release" "ok    PC: files" /home/runner/work --release
 places "a folder of the PC in an image of one's own: only a note" "NOTE  PC: files" /home/someone
 WEB=www/luci-static

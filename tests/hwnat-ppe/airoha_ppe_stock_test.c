@@ -299,7 +299,7 @@ static void ppe_test_mtu(struct kunit *test)
 	fake_reg[EN7523_PPE_MTU_DROP / 4] = 0x12345678;
 
 	airoha_ppe_debugfs_mtu_show(&m, NULL);
-	KUNIT_EXPECT_STREQ(test, m.buf, "0 2000\n1 1534\n2 2008\n3 2012\n4 2016\n5 2020\n6 2024\n"
+	KUNIT_EXPECT_STREQ(test, m.buf, "0 2000\n1 1514\n2 2008\n3 2012\n4 2016\n5 2020\n6 2024\n"
 			   "drop 0x12345678\n");
 
 	KUNIT_EXPECT_EQ(test, airoha_ppe_debugfs_mtu_set(t->eth.ppe, "1 1518\n"), 0);

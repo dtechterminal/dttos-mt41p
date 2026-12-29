@@ -58,9 +58,9 @@ the same configuration as before.
    2026-12-27**. Settings that stay and sysupgrade: **installed 2026-12-29**. What was not
    tried with it: `way-back.md`, "An image that may write the flash", end of step 6.
 7. **Hardware NAT** without the NPU: **done 2026-12-27**, on by default. IPv6, PPPoE
-   and VLAN tags are corrected on the PC (patches 0032 to 0034, 2026-12-28) and wait
-   for `tools/nat-test.sh` on the router, see below. Tried
-   with IPv4 on one socket only.
+   and VLAN tags (patches 0032 to 0034) were measured on the router on 2026-12-29, see
+   `board-facts.md`. Open: an image with patch 0037 (UDP into PPPoE), plain IPv4 and
+   IPv6 between two sockets, and an MTU below 1500 set by hand.
 8. **Hardware NAT to WiFi clients**: tried twice on the router on 2026-12-27, off by
    default. Downloads go through the hardware with 7 to 12 % CPU instead of 67 to 71 %,
    and the small reset of the WiFi chip works. A full reset of the chip with it froze the
@@ -78,7 +78,10 @@ the same configuration as before.
 
 ## The hardware NAT test on the router
 
-Written 2026-12-29. Nothing of it has been done yet.
+Done on 2026-12-29 with one cable, all but the two cases that need the second one. The
+results are in `board-facts.md`. This is how to do it again, after a change to the driver.
+The computer was a Mac whose adapter drops full-size frames with a VLAN tag: `SIZE=1496`
+before the command, `SIZE=1488` for a VLAN with PPPoE.
 
 To ask the owner first:
 
@@ -118,9 +121,7 @@ Then:
 5. `tools/nat-test.sh limits`, about 12 minutes. The line "limits before the
    test" has the value of the register that may drop long frames (`drop`): it belongs into
    `board-facts.md`. Then it says for each limit if longer packets go to the CPU or are
-   dropped. UDP into PPPoE
-   may go to the hardware only if they go to the CPU. With "dropped", "unclear" or no
-   limit that counts it stays in software.
+   dropped. On 2026-12-29: only number 1 counts, and they go to the CPU.
 6. `tools/nat-test.sh stop`. It also ends the program on the computer. The router's
    settings come back by themselves too, after 8 minutes without contact or with a
    restart. Pull the second cable, then put the settings of that socket back.

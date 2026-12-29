@@ -646,7 +646,9 @@ second cable and was not measured.
 counts, both ways. It compares the IP packet plus 14 bytes, plus 22 into PPPoE; a VLAN tag is not
 counted. Longer packets go to the CPU, none was lost. `PPE_MTU_DRP` holds 0. With limit 1 at 1514
 (set by hand) and UDP allowed, all PPPoE cases had 930 Mbit/s, and packets that are too long were
-split or answered with "too big, 1492". Our driver sets 1538: too wide for UDP into PPPoE.
+split or answered with "too big, 1492". The driver of v2026.12.1 sets 1538: too wide for UDP into PPPoE, which it therefore leaves in
+software. Patch 0037 sets 1514 and gives it to the hardware. **An image with it has not run on
+the router yet.** Stock writes 2000, 2004 up to 2024 into the seven limits.
 
 **Full-size frames with a VLAN tag (1518 bytes) did not reach the test program**, with hardware NAT
 or without. The Mac's network adapter counted 1.4 million receive errors in that case, so the router
@@ -664,7 +666,7 @@ Where a connection goes with these patches, as the driver's test on the PC shows
 |---|---|---|
 | plain, one VLAN tag, two VLAN tags; IPv4 and IPv6 | hardware | hardware |
 | PPPoE, also with one VLAN tag; TCP | hardware | hardware |
-| the same, UDP | software | hardware |
+| the same, UDP | software; hardware with patch 0037 | hardware |
 | PPPoE with two tags, an 802.1ad tag, NAT of IPv6, DS-Lite, 6rd, WireGuard, GRE | software | software |
 
 The same test shows that fragments and packets with IP options or IPv6 extension
@@ -715,27 +717,12 @@ provider for a test has to answer TCP, if only with a refusal.
 
 Guesses, to be measured:
 
-- **The length limit.** The PPE has seven limits (0x1fb50f04 on, 16 bits each). Stock
-  writes 2000, 2004 up to 2024, sets them by the port a frame leaves through, and
-  calls them by VLAN layer in its own listing. Our driver sets number 1 to 1534. What
-  they count is not known. That packets over the limit go to the CPU is written in
-  that public driver, and `hw_nat.ko` has "Hit bind and exceed MTU" in its list of
-  reasons why a packet is at the CPU. As it is, a UDP packet of 1493 to 1500 bytes would
-  leave the hardware too long for PPPoE. So UDP to a PPPoE provider stays in software.
-- **Longer packets may also be dropped.** Right in front of the limits, at 0x1fb50f00,
-  is a register that `hw_nat.ko` lists as PPE_MTU_DRP. That is read in its code
-  (2026-12-29), and nothing was found in stock's modules that writes it. By its name the
-  chip drops longer frames and does not give them to the CPU. What it holds on the
-  router has not been read yet: our kernel has no `/dev/mem`, so the driver shows it, as
-  `drop` in `/sys/kernel/debug/ppe/mtu` (patch 0034). `tools/nat-test.sh limits` prints
-  it, and tells "in hardware", "to the CPU" and "dropped" apart. UDP into PPPoE may go
-  to the hardware only if the longer packets turn out to go to the CPU.
 - **A WAN with an MTU below 1500 set by hand** has the same problem as PPPoE, and no
   patch for it. By reading the kernel and the driver, 2026-12-29: in software each
   packet is compared with the MTU of the way out. For the hardware nobody does that,
   and its limit is counted from the largest MTU of all sockets of the switch, so from
-  1500. UDP packets longer than the MTU of the WAN would go out as they are. For TCP the
-  firewall sets the size. Until that is measured, such a WAN is safe only with the
+  1500 (patch 0037: never from more). UDP packets longer than the MTU of the WAN would go
+  out as they are. For TCP the firewall sets the size. Until that is measured, such a WAN is safe only with the
   hardware NAT off.
 - Fragments, and packets with IP options or IPv6 extension headers, are expected to go
   through the CPU also when their connection is in hardware.

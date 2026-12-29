@@ -603,8 +603,8 @@ static void ppe_test_registers(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, fake_reg[REG_PPE_TB_CFG(0) / 4], 0xee403fbc);
 	KUNIT_EXPECT_EQ(test, fake_reg[REG_PPE_TB_BASE(0) / 4],
 			0x80000000 + SRAM_ENTRIES * PPE_ENTRY_SIZE);
-	/* 1500 + 14 + two VLANs 8 + PPPoE 8 + 4 */
-	KUNIT_EXPECT_EQ(test, fake_reg[REG_PPE_MTU(0, 1) / 4] >> 16, 1534);
+	/* 1500 + 14: the tags do not count, measured on the router */
+	KUNIT_EXPECT_EQ(test, fake_reg[REG_PPE_MTU(0, 1) / 4] >> 16, 1514);
 	for (i = 0; i < SRAM_ENTRIES; i++)
 		KUNIT_EXPECT_EQ(test, ppe_test_state(t, i), AIROHA_FOE_STATE_INVALID);
 }
