@@ -61,8 +61,8 @@ the same configuration as before.
    and VLAN tags (patches 0032 to 0034) were measured on the router on 2026-12-29, see
    `board-facts.md`. Open: an image with patch 0037 (UDP into PPPoE), plain IPv4 and
    IPv6 between two sockets, and an MTU below 1500 set by hand.
-8. **Hardware NAT to WiFi clients**: tried twice on the router on 2026-12-27, off by
-   default. Downloads go through the hardware with 7 to 12 % CPU instead of 67 to 71 %,
+8. **Hardware NAT to WiFi clients**: tried twice on the router on 2026-12-27, on by
+   default since 2026-12-29 (the owner's decision). Downloads go through the hardware with 7 to 12 % CPU instead of 67 to 71 %,
    and the small reset of the WiFi chip works. A full reset of the chip with it froze the
    router twice, and the second time only a power cut brought stock back. Since 0029 there is
    no such reset: when the chip crashes WiFi is off until a restart, and the cables go on. 0030

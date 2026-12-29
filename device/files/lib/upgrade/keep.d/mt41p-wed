@@ -1,0 +1,6 @@
+# The switches of the WED: "off" after a hang has to outlive an upgrade.
+# Never mt41p-wed.running and .cuts, they belong to one run.
+/etc/mt41p-wed
+/etc/mt41p-wed-flows
+/etc/mt41p-wed-restart
+/etc/mt41p-wed.log

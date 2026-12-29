@@ -17,5 +17,5 @@ CONFIG_KERNEL_BUILD_USER="builder"
 CONFIG_KERNEL_BUILD_DOMAIN="dttos"
 # Reads and writes the boot flags: /lib/upgrade/mt41p-bank.sh
 CONFIG_PACKAGE_uboot-envtools=y
-# Hardware NAT to WiFi, off until /etc/init.d/mt41p-wed is told to use it
+# Hardware NAT to WiFi, switched by /etc/init.d/mt41p-wed
 CONFIG_PACKAGE_kmod-airoha-wed=y

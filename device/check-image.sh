@@ -260,17 +260,25 @@ for f in $(grep -oE 'mt41p_[a-z_]+' "$T/root/sbin/boot-guard" 2>/dev/null | grep
 done
 none "laser and flash: dangerous modules" \
 	'pon|en7571|optic|slic|tcled|mtd-rw|/(phy|spi|qdma[^/]*)\.ko$' "$T/modules"
-# WED is off until somebody switches it on, and WiFi starts without its driver.
+# WED is switched on by the two files of its service and by nothing else: only the
+# service switches it off again after a hang. WiFi starts without its driver.
 # The switch for flows to WiFi, ppe_wifi, is part of the kernel. So it could also
 # come in with the boot arguments, past the service that switches it off after a
 # hang. The kernel takes "-" for "_" in such a name.
 SWITCHES='(ppe[-_]wifi|wed[-_]enable)'
 (cd "$T/root" 2>/dev/null && {
-	find etc -name 'mt41p-wed*' -type f ! -path etc/init.d/mt41p-wed
+	find etc -name 'mt41p-wed*' ! -path etc/init.d/mt41p-wed ! -path 'etc/rc.d/*' ! -path etc/mt41p-wed ! -path etc/mt41p-wed-flows
 	grep -rsE '^[^#]*(wed[-_]enable|airoha[-_]wed)' etc/modules.conf etc/modules.d etc/modules-boot.d
 	grep -rsE --exclude=mt41p-wed '^[^#]*ppe[-_]wifi' etc lib/preinit
 }) > "$T/wed"
-none "WED: switched on in the image" . "$T/wed"
+none "WED: switched on in the image past its service" . "$T/wed"
+# "off" after a hang has to outlive an upgrade, else the next image hangs again
+for f in etc/mt41p-wed etc/mt41p-wed-flows; do
+	[ -e "$T/root/$f" ] || continue
+	is "WED: $f" on "$(cat "$T/root/$f")"
+	grep -qxF "/$f" "$T/root/lib/upgrade/keep.d/mt41p-wed" 2>/dev/null && ok "WED: an upgrade keeps /$f" ||
+		bad "WED: an upgrade forgets /$f"
+done
 none "WED: switched on in the device tree" "$SWITCHES" "$T/dts"
 grep -aoE "$SWITCHES=[^[:cntrl:] ]*" "$T/Image" > "$T/wed"
 none "WED: switched on in the kernel's own boot arguments" . "$T/wed"

@@ -34,7 +34,7 @@ It stays in bank 2, and DTTOS does not write there.
 | Wrong | the usage per device: too low while hardware NAT is on |
 | Settings | after a fault of the flash nothing is saved until the next restart, and only `boot-guard status` over SSH says so |
 | **Take care** | an MTU below 1500 that you set by hand for your provider: switch **hardware NAT** off in the setup page, under "Performance". It is on by default. The switch takes effect at the next restart. PPPoE is fine, its 1492 is taken care of |
-| Switched off | WiFi through the hardware (WED). It is in the image and not finished. Leave it off |
+| **Take care** | WiFi through the hardware (WED) is on by default. Downloads take far less CPU with it. When the WiFi chip crashes, WiFi stays off until a restart. The router itself may stop, too: then pull the plug for half a minute. After a hang it starts without WED. To switch it off: `echo off >/etc/mt41p-wed; echo off >/etc/mt41p-wed-flows` over SSH, then restart |
 | Does not work | fibre, phone, bridge mode |
 
 The whole list: [features and their state](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/notes/parity.md).

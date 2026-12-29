@@ -37,7 +37,7 @@ that you need.
 - [The features of the other DTTOS routers, and their state here](notes/parity.md)
 - [What we know about the board](notes/board-facts.md)
 - [The way back to the stock firmware](notes/way-back.md)
-- [WiFi through the hardware](notes/wifi-offload.md): in the image, switched off. Leave it off.
+- [WiFi through the hardware](notes/wifi-offload.md): on by default in images after v2026.12.1, still a trial. Off in that release.
   Downloads worked in two tries, but a full reset of the WiFi chip with it froze the router.
   There is no such reset any more, and that has not been tried on the router yet
 - [The plan](notes/plan.md)
@@ -418,7 +418,7 @@ checks the addresses of the LAN and of a WAN on a LAN port. For the WAN it needs
 netifd built for the PC (`tests/build-netifd.sh`). `tests/switch.sh` runs the
 switch driver's code for multicast groups and spanning tree frames.
 `tests/hwnat.sh` runs the service for the hardware NAT through hangs, crashes and
-power cuts, `tests/wed.sh` does the same for hardware NAT to WiFi, which is off
+power cuts, `tests/wed.sh` does the same for hardware NAT to WiFi
 (`notes/wifi-offload.md` says what of it has run on the router).
 `tests/hwnat-ppe/run.sh` tests the driver's table in the kernel's own test
 runner, also against the entries of the stock firmware for VLAN tags, PPPoE and IPv6.

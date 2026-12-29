@@ -1,9 +1,9 @@
 #!/bin/sh /etc/rc.common
-# Hardware NAT to WiFi. Two switches, and neither file is in the image:
-#   echo on >/etc/mt41p-wed          the WiFi chip sends through the WED. From
-#                                    the next restart on: mt7915e has to find it.
-#   echo on >/etc/mt41p-wed-flows    the hardware NAT may send to WiFi too. At
-#                                    once with "/etc/init.d/mt41p-wed start".
+# Hardware NAT to WiFi. Two switches, both "on" in the image. "off" in them:
+#   /etc/mt41p-wed          the WiFi chip sends through the WED. From the next
+#                           restart on: mt7915e has to find it.
+#   /etc/mt41p-wed-flows    the hardware NAT may send to WiFi too. At once with
+#                           "/etc/init.d/mt41p-wed start".
 # The second needs the first, and the hardware NAT itself (mt41p-hwnat).
 #
 # This runs before /etc/init.d/boot loads mt7915e. When the router hangs with

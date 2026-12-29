@@ -9,10 +9,12 @@ After the second time it came back only when the power was cut.** The cause is k
 see "What is known of the cause". mt76 starts such a reset by itself when the chip's firmware
 crashes. So since patch 0029 there is none any more with this switched on: **after a crash of
 the chip's firmware WiFi goes off until the router is restarted, and the cables go on.** See
-"When the chip does not answer". This has run on the PC only. Do not switch it on outside a
-trial with somebody at the plug.
+"When the chip does not answer". This has run on the PC only.
 
-All of it is off by default, behind two switches. Patches 0021 to 0030. 0029, 0030, and what
+**On by default since 2026-12-29, the owner's decision, before the third trial.** Until that has
+passed, a crash of the WiFi chip may still stop the router until the power is cut. Off:
+`echo off >/etc/mt41p-wed; echo off >/etc/mt41p-wed-flows`, then a restart. The release v2026.12.1
+has it off. Patches 0021 to 0030. 0029, 0030, and what
 was changed in 0023, 0024 and 0028 after the second trial, have only run on the PC, see "After
 the second trial".
 
@@ -587,6 +589,7 @@ of `txinfo` has a count for each status bit.
 | `echo on >/etc/mt41p-wed` | the MT7916 sends through the WED | the next restart |
 | `echo on >/etc/mt41p-wed-flows` | the hardware NAT may send to WiFi | at once, with `/etc/init.d/mt41p-wed start` |
 
+Both are `on` in the image since 2026-12-29, and an upgrade keeps them.
 The second needs the first, and the hardware NAT itself. After a hang, or the third
 power cut in a row, `/etc/init.d/mt41p-wed` writes both off.
 

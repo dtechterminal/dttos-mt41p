@@ -288,7 +288,12 @@ done
 files "the generator in the list of modules" "generator: files" etc/modules.d/random-airoha airoha-trng
 files "the generator in the list for the early start" "generator: files" etc/modules-boot.d/random-airoha airoha-trng
 files "a script that loads the generator" "generator: files" etc/uci-defaults/x "modprobe airoha_trng"
-for f in "" -flows; do files "a WED switch in the image: mt41p-wed$f" "switched on in the image" etc/mt41p-wed$f on; done
+mkdir -p root/lib/upgrade/keep.d; cp "$FILES/lib/upgrade/keep.d/mt41p-wed" root/lib/upgrade/keep.d/
+for f in mt41p-wed mt41p-wed-flows; do cp "$FILES/etc/$f" root/etc/; done
+pack; pass "WED switched on by its own two files passes" r.sq
+for f in "" -flows; do files "a WED switch with something else in it: mt41p-wed$f" "WED: etc/mt41p-wed$f" etc/mt41p-wed$f maybe; done
+files "a third WED file" "switched on in the image" etc/mt41p-wed.running x
+files "an upgrade that forgets the WED switches" "an upgrade forgets /etc/mt41p-wed-flows" lib/upgrade/keep.d/mt41p-wed /etc/mt41p-wed
 files "WED switched on in modules.conf" "switched on in the image" etc/modules.conf '# x\noptions mt7915e wed_enable=1'
 files "WED switched on in modules.d" "switched on in the image" etc/modules.d/mt7915e 'mt7915e wed_enable=Y'
 files "the WED driver loads by itself" "switched on in the image" etc/modules.d/50-wed airoha-wed

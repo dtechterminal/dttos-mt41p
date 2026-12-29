@@ -647,8 +647,9 @@ counts, both ways. It compares the IP packet plus 14 bytes, plus 22 into PPPoE; 
 counted. Longer packets go to the CPU, none was lost. `PPE_MTU_DRP` holds 0. With limit 1 at 1514
 (set by hand) and UDP allowed, all PPPoE cases had 930 Mbit/s, and packets that are too long were
 split or answered with "too big, 1492". The driver of v2026.12.1 sets 1538: too wide for UDP into PPPoE, which it therefore leaves in
-software. Patch 0037 sets 1514 and gives it to the hardware. **An image with it has not run on
-the router yet.** Stock writes 2000, 2004 up to 2024 into the seven limits.
+software. Patch 0037 sets 1514 and gives it to the hardware. An image with it runs on the router since
+2026-12-29 and shows both values. **Its speed for UDP into PPPoE was not measured yet**, only the
+same values set by hand. Stock writes 2000, 2004 up to 2024 into the seven limits.
 
 **Full-size frames with a VLAN tag (1518 bytes) did not reach the test program**, with hardware NAT
 or without. The Mac's network adapter counted 1.4 million receive errors in that case, so the router

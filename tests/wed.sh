@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The two switches of the WED on the PC, with made-up files: are both off in the
+# The two switches of the WED on the PC, with made-up files: are both on in the
 # image, do they come back off after a hang, and is WiFi left alone?
 #   tests/wed.sh [<shell>...]    default: sh
 set -u
@@ -70,7 +70,9 @@ got() {
 }
 files() { echo "$(cat "$wed" 2>/dev/null) $(cat "$flows" 2>/dev/null)"; }
 
-is "the image has no switch file" "" "$(find device/files -name 'mt41p-wed*' ! -path '*/init.d/*')"
+is "the image has both on" "on on" "$(cat device/files/etc/mt41p-wed) $(cat device/files/etc/mt41p-wed-flows)"
+is "an upgrade keeps both, and no mark of a run" "/etc/mt41p-wed /etc/mt41p-wed-flows /etc/mt41p-wed-restart /etc/mt41p-wed.log" \
+	"$(grep -v '^#' device/files/lib/upgrade/keep.d/mt41p-wed | xargs)"
 is "it runs before WiFi is loaded" "START=09" "$(grep '^START=' device/files/etc/init.d/mt41p-wed)"
 fresh - -
 is "no files: nothing" "-- -- N" "$(got)"
