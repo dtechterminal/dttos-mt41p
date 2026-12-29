@@ -1,0 +1,322 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Mon, 28 Dec 2026 19:40:00 +0530
+Subject: [PATCH] airoha: en7523: hardware NAT and tunnels, fragments and
+ extension headers
+
+DS-Lite, 6rd, WireGuard, fragments and IPv6 extension headers could put a
+connection into the wrong place of the table, and each connection through a
+tunnel wrote an error into the kernel log. They stay in software now.
+
+Not tried on the router.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ...name-an-entry-by-the-first-IP-header.patch | 295 ++++++++++++++++++
+ 1 file changed, 295 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/948-02-net-airoha-en7523-name-an-entry-by-the-first-IP-header.patch
+
+diff --git a/target/linux/airoha/patches-6.18/948-02-net-airoha-en7523-name-an-entry-by-the-first-IP-header.patch b/target/linux/airoha/patches-6.18/948-02-net-airoha-en7523-name-an-entry-by-the-first-IP-header.patch
+new file mode 100644
+index 0000000..bdd778b
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/948-02-net-airoha-en7523-name-an-entry-by-the-first-IP-header.patch
+@@ -0,0 +1,295 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Mon, 28 Dec 2026 19:40:00 +0530
++Subject: [PATCH] net: airoha: en7523: name an entry only by the first IP header
++
++The driver looks at a packet to find out to which flow an entry of the PPE
++belongs. It searched the first 96 bytes for anything that looks like an IP
++header of a known flow. With DS-Lite, 6rd and other tunnels that found the inner
++header. The entry belongs to the outer packet, so the flow was written to a place
++where the PPE never finds it, and took the place of the outer one.
++
++Now it goes through the frame as the PPE does: tag of the switch, up to two VLAN
++tags, PPPoE, IP header. Packets with IPv4 options, fragments and IPv6 packets
++with an extension header name no entry: the PPE leaves them to the CPU, as far
++as is known.
++
++Flows that come out of a tunnel of the kernel are refused at once. They would
++wait for an entry for ever, and each new entry is compared with all that wait.
++The other way of such a flow, into the tunnel, has always been refused, but with
++an error in the kernel log for each flow. That is a debug message now.
++
++Not run on hardware yet.
++---
++ drivers/net/ethernet/airoha/airoha_ppe.c |  192 +++++++++++++++---------------
++ 1 file changed, 98 insertions(+), 94 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -4,13 +4,16 @@
++  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
++  */
++ 
+++#include <linux/if_arp.h>
++ #include <linux/if_pppox.h>
++ #include <linux/ip.h>
++ #include <linux/if_vlan.h>
++ #include <linux/ipv6.h>
++ #include <linux/of_platform.h>
++ #include <linux/platform_device.h>
+++#include <linux/ppp_defs.h>
++ #include <linux/rhashtable.h>
+++#include <net/ip.h>
++ #include <net/ipv6.h>
++ #include <net/pkt_cls.h>
++ #include <net/route.h>
++@@ -1313,7 +1316,11 @@ airoha_ppe_skb_read_ipv4_tuple_at(struct
++ 		return false;
++ 
++ 	iph = skb_header_pointer(skb, off, sizeof(_iph), &_iph);
++-	if (!iph || iph->version != 4 || iph->ihl < 5)
+++	if (!iph || iph->version != 4)
+++		return false;
+++
+++	/* The PPE leaves packets with options and all fragments to the CPU */
+++	if (iph->ihl != 5 || ip_is_fragment(iph))
++ 		return false;
++ 
++ 	if (iph->protocol != IPPROTO_TCP && iph->protocol != IPPROTO_UDP)
++@@ -1336,13 +1343,7 @@ static bool
++ airoha_ppe_skb_read_ipv6_tuple_at(struct sk_buff *skb, unsigned int off,
++ 				  struct airoha_ppe_skb_tuple *tuple)
++ {
++-	struct ipv6_opt_hdr _opth, *opth;
++-	struct ip_auth_hdr _authh, *authh;
++-	struct frag_hdr _fragh, *fragh;
++ 	struct ipv6hdr _ip6h, *ip6h;
++-	unsigned int l4_off, hdr_len;
++-	u8 nexthdr;
++-	int i;
++ 
++ 	if (off + sizeof(_ip6h) > skb->len)
++ 		return false;
++@@ -1356,110 +1357,89 @@ airoha_ppe_skb_read_ipv6_tuple_at(struct
++ 	    off + sizeof(*ip6h) + ntohs(ip6h->payload_len) > skb->len)
++ 		return false;
++ 
++-	nexthdr = ip6h->nexthdr;
++-	l4_off = off + sizeof(*ip6h);
++-
++-	/* Traverse a bounded number of IPv6 extension headers. */
++-	for (i = 0; i < 8; i++) {
++-		switch (nexthdr) {
++-		case NEXTHDR_HOP:
++-		case NEXTHDR_ROUTING:
++-		case NEXTHDR_DEST:
++-			opth = skb_header_pointer(skb, l4_off,
++-						 sizeof(_opth), &_opth);
++-			if (!opth)
++-				return false;
++-
++-			hdr_len = ipv6_optlen(opth);
++-			if (!hdr_len || l4_off + hdr_len > skb->len)
++-				return false;
++-
++-			nexthdr = opth->nexthdr;
++-			l4_off += hdr_len;
++-			continue;
++-		case NEXTHDR_FRAGMENT:
++-			fragh = skb_header_pointer(skb, l4_off,
++-						  sizeof(_fragh), &_fragh);
++-			if (!fragh)
++-				return false;
++-
++-			/* Only the first fragment contains the L4 header. */
++-			if (ntohs(fragh->frag_off) & 0xfff8)
++-				return false;
++-
++-			nexthdr = fragh->nexthdr;
++-			l4_off += sizeof(*fragh);
++-			continue;
++-		case NEXTHDR_AUTH:
++-			authh = skb_header_pointer(skb, l4_off,
++-						  sizeof(_authh), &_authh);
++-			if (!authh)
++-				return false;
++-
++-			hdr_len = (authh->hdrlen + 2) << 2;
++-			if (!hdr_len || l4_off + hdr_len > skb->len)
++-				return false;
++-
++-			nexthdr = authh->nexthdr;
++-			l4_off += hdr_len;
++-			continue;
++-		case NEXTHDR_NONE:
++-		case NEXTHDR_ESP:
++-			return false;
++-		default:
++-			goto l4;
++-		}
++-	}
++-
++-	return false;
++-
++-l4:
++-	if (nexthdr != IPPROTO_TCP && nexthdr != IPPROTO_UDP)
+++	/* With an extension header the PPE does not see the ports */
+++	if (ip6h->nexthdr != IPPROTO_TCP && ip6h->nexthdr != IPPROTO_UDP)
++ 		return false;
++ 
++ 	tuple->family = AIROHA_PPE_TUPLE_IPV6;
++-	tuple->l4proto = nexthdr;
+++	tuple->l4proto = ip6h->nexthdr;
++ 	tuple->v6.src = ip6h->saddr;
++ 	tuple->v6.dst = ip6h->daddr;
++ 
++-	return airoha_ppe_skb_read_ports(skb, l4_off, nexthdr, tuple);
+++	return airoha_ppe_skb_read_ports(skb, off + sizeof(*ip6h),
+++					 ip6h->nexthdr, tuple);
++ }
++ 
+++/* The PPE picks the entry by the first IP header, so that is the one to look
+++ * at: behind the tag of the switch, up to two VLAN tags and PPPoE. One further
+++ * in (DS-Lite, 6rd, GRE) belongs to a packet that the PPE does not know. A flow
+++ * put into the entry of the outer packet would never be found there.
+++ */
++ static bool
++ airoha_ppe_skb_find_tuple(struct sk_buff *skb,
++ 			  struct airoha_ppe_skb_tuple *tuple)
++ {
++-	static const unsigned int fixed_offsets[] = {
++-		0,
++-		ETH_HLEN,
++-		ETH_HLEN + VLAN_HLEN,
++-		ETH_HLEN + 2 * VLAN_HLEN,
++-	};
++-	unsigned int i, off, max_scan;
+++	struct vlan_hdr _vlan, *vlan;
+++	int off, vlans = 0;
+++	__be16 proto;
+++
+++	if (!skb_mac_header_was_set(skb))
+++		return false;
+++
+++	off = skb_mac_offset(skb) + ETH_HLEN;
+++	if (off < 0)
+++		return false;
++ 
++ 	/* skb->protocol is not reliable at this point on EN7523. */
++-	for (i = 0; i < ARRAY_SIZE(fixed_offsets); i++) {
++-		off = fixed_offsets[i];
++-		if (airoha_ppe_skb_read_ipv4_tuple_at(skb, off, tuple) ||
++-		    airoha_ppe_skb_read_ipv6_tuple_at(skb, off, tuple))
++-			return true;
++-	}
+++	proto = eth_hdr(skb)->h_proto;
++ 
++-	off = skb_network_offset(skb);
++-	if (off < skb->len &&
++-	    (airoha_ppe_skb_read_ipv4_tuple_at(skb, off, tuple) ||
++-	     airoha_ppe_skb_read_ipv6_tuple_at(skb, off, tuple)))
++-		return true;
+++	/* The tag of the switch stands in the place of the type, its first
+++	 * byte is 0, 1 or 2. Behind it all is as with a VLAN tag.
+++	 */
+++	if (!eth_proto_is_802_3(proto))
+++		vlans--;
+++	else if (!eth_type_vlan(proto))
+++		goto l3;
++ 
++-	/* The packet can still carry a switch/special tag before L3. */
++-	max_scan = min_t(unsigned int, skb->len, 96);
++-	for (off = 0; off < max_scan; off++) {
++-		if (airoha_ppe_skb_read_ipv4_tuple_at(skb, off, tuple) ||
++-		    airoha_ppe_skb_read_ipv6_tuple_at(skb, off, tuple))
++-			return true;
+++	do {
+++		if (++vlans > 2)
+++			return false;
+++
+++		vlan = skb_header_pointer(skb, off, sizeof(_vlan), &_vlan);
+++		if (!vlan)
+++			return false;
+++
+++		proto = vlan->h_vlan_encapsulated_proto;
+++		off += VLAN_HLEN;
+++	} while (eth_type_vlan(proto));
+++
+++l3:
+++	if (proto == htons(ETH_P_PPP_SES)) {
+++		/* version, type and code; session; length; protocol */
+++		__be16 _ppp[PPPOE_SES_HLEN / sizeof(__be16)], *ppp;
+++
+++		ppp = skb_header_pointer(skb, off, sizeof(_ppp), _ppp);
+++		if (!ppp || ppp[0] != htons(0x1100))
+++			return false;
+++
+++		if (ppp[3] == htons(PPP_IP))
+++			proto = htons(ETH_P_IP);
+++		else if (ppp[3] == htons(PPP_IPV6))
+++			proto = htons(ETH_P_IPV6);
+++		else
+++			return false;
+++
+++		off += PPPOE_SES_HLEN;
++ 	}
++ 
++-	return false;
+++	switch (proto) {
+++	case htons(ETH_P_IP):
+++		return airoha_ppe_skb_read_ipv4_tuple_at(skb, off, tuple);
+++	case htons(ETH_P_IPV6):
+++		return airoha_ppe_skb_read_ipv6_tuple_at(skb, off, tuple);
+++	default:
+++		return false;
+++	}
++ }
++ 
++ static bool
++@@ -1823,6 +1803,26 @@ static int airoha_ppe_entry_idle_time(st
++ 	return airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
++ }
++ 
+++/* Packets that come out of a tunnel of the kernel (DS-Lite, 6rd, WireGuard, PPP
+++ * over something else than PPPoE) are not the ones that the PPE has seen. Such a
+++ * flow would wait for an entry for ever, and every new one is compared with it.
+++ */
+++static bool airoha_ppe_from_tunnel(struct flow_rule *rule)
+++{
+++	struct flow_match_meta match;
+++	struct net_device *dev;
+++	bool ret;
+++
+++	flow_rule_match_meta(rule, &match);
+++
+++	rcu_read_lock();
+++	dev = dev_get_by_index_rcu(&init_net, match.key->ingress_ifindex);
+++	ret = dev && dev->type != ARPHRD_ETHER;
+++	rcu_read_unlock();
+++
+++	return ret;
+++}
+++
++ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
++ 					   struct flow_cls_offload *f)
++ {
++@@ -1844,6 +1844,9 @@ static int airoha_ppe_flow_offload_repla
++ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
++ 		return -EOPNOTSUPP;
++ 
+++	if (airoha_is(eth, en7523) && airoha_ppe_from_tunnel(rule))
+++		return -EOPNOTSUPP;
+++
++ 	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_CONTROL)) {
++ 		struct flow_match_control match;
++ 
++@@ -1935,7 +1938,8 @@ static int airoha_ppe_flow_offload_repla
++ 
++ 	if (!is_valid_ether_addr(data.eth.h_source) ||
++ 	    !is_valid_ether_addr(data.eth.h_dest)) {
++-		dev_err(eth->dev, "Invalid ether addr on flow replace\n");
+++		/* every flow into a tunnel, for one */
+++		dev_dbg(eth->dev, "Invalid ether addr on flow replace\n");
++ 		return -EINVAL;
++ 	}
++ 
+-- 
+2.56.1
+

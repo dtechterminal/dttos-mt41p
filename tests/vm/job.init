@@ -1,0 +1,7 @@
+#!/bin/sh /etc/rc.common
+# Tests only: does what the PC has put on the second disk.
+START=99
+start() {
+	tr -d '\000' </dev/vdb >/tmp/job
+	(sh /tmp/job </dev/null >/dev/console 2>&1 &)
+}

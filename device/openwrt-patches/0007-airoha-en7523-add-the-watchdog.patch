@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sat, 26 Dec 2026 23:37:21 +0530
+Subject: [PATCH 7/9] airoha: en7523: add the watchdog
+
+The boot loader or code in front of the kernel may have started it, so the
+driver takes over a running one. Measured on the GX Group MT41P: it counts 125
+million ticks per second, half the bus clock, as the driver assumes.
+---
+ target/linux/airoha/dts/en7523.dtsi           |  7 +++++
+ ...-airoha-take-over-a-running-watchdog.patch | 26 +++++++++++++++++++
+ 2 files changed, 33 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/936-watchdog-airoha-take-over-a-running-watchdog.patch
+
+diff --git a/target/linux/airoha/dts/en7523.dtsi b/target/linux/airoha/dts/en7523.dtsi
+index 25195a26db..c04cb78a0f 100644
+--- a/target/linux/airoha/dts/en7523.dtsi
++++ b/target/linux/airoha/dts/en7523.dtsi
+@@ -126,6 +126,13 @@
+ 		status = "okay";
+ 	};
+ 
++	watchdog@1fbf0100 {
++		compatible = "airoha,en7581-wdt";
++		reg = <0x1fbf0100 0x3c>;
++		clocks = <&scu EN7523_CLK_BUS>;
++		clock-names = "bus";
++	};
++
+ 	gpio0: gpio@1fbf0200 {
+ 		compatible = "airoha,en7523-gpio";
+ 		reg = <0x1fbf0204 0x4>,
+diff --git a/target/linux/airoha/patches-6.18/936-watchdog-airoha-take-over-a-running-watchdog.patch b/target/linux/airoha/patches-6.18/936-watchdog-airoha-take-over-a-running-watchdog.patch
+new file mode 100644
+index 0000000000..646530b787
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/936-watchdog-airoha-take-over-a-running-watchdog.patch
+@@ -0,0 +1,26 @@
++From: dttos <dttos@localhost>
++Subject: [PATCH] watchdog: airoha: take over a running watchdog
++
++When the boot loader has started the watchdog, the core has to know
++(WDOG_HW_RUNNING). It then feeds it until user space takes over. Without
++that the router restarts in the middle of the boot.
++
++--- a/drivers/watchdog/airoha_wdt.c
+++++ b/drivers/watchdog/airoha_wdt.c
++@@ -164,6 +164,16 @@
++ 	watchdog_set_nowayout(wdog_dev, nowayout);
++ 	watchdog_stop_on_unregister(wdog_dev);
++ 
+++	/*
+++	 * Already started by the boot loader, maybe with another timeout: load
+++	 * ours and let the core feed it until user space does.
+++	 */
+++	if (readl(airoha_wdt->base + TIMER_CTRL) & WDT_ENABLE) {
+++		airoha_wdt_start(wdog_dev);
+++		airoha_wdt_ping(wdog_dev);
+++		set_bit(WDOG_HW_RUNNING, &wdog_dev->status);
+++	}
+++
++ 	ret = devm_watchdog_register_device(dev, wdog_dev);
++ 	if (ret)
++ 		return ret;
+-- 
+2.56.1
+

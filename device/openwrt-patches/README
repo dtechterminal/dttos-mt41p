@@ -1,0 +1,25 @@
+Patches for OpenWrt, on top of the parent's
+===========================================
+
+They are applied in the order of their numbers, after openwrt-patches/ of the
+parent (parent.lock). Only files that end in .patch are.
+
+trial/ is not applied. It holds patches for trial images: each changes something for
+every driver and has not run on the router. To build one, copy it into this folder.
+  0031  the bus timeout, see "The bus timeout" in notes/fibre.md
+
+Licence: a patch has the licence of the files that it changes. Most of these
+patches add patches, and for those it is the licence of what they change:
+
+  kernel (target/linux/airoha/patches-6.18)      GPL-2.0
+  mt76 (package/kernel/mt76/patches)             BSD-3-Clause-Clear
+  U-Boot's tools (package/boot/uboot-tools)      GPL-2.0 or later
+  the rest of OpenWrt                            GPL-2.0
+  a file that states a licence of its own        that one
+
+So our own patches for mt76, 109 and 111 to 119, are under the
+BSD-3-Clause-Clear licence too, like 110, which is not ours.
+
+Author: "dttos <dttos@localhost>" is Ankur Pandey <ankurpandeyvns@gmail.com>.
+New patches use that name. A patch from somebody else names its author in its From
+line, or under "Based on", and where it was taken from.

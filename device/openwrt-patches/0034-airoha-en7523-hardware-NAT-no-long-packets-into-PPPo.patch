@@ -1,0 +1,228 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Mon, 28 Dec 2026 19:40:00 +0530
+Subject: [PATCH] airoha: en7523: hardware NAT: no long packets into PPPoE
+
+UDP packets of 1493 to 1500 bytes would have left the hardware as frames that
+are too long for the provider. UDP into PPPoE stays in software; TCP both ways
+and UDP out of PPPoE go through the hardware.
+
+/sys/kernel/debug/ppe/bind shows the PPPoE session, and the new file mtu beside
+it is for measuring the length limits of the hardware. It also shows the register
+PPE_MTU_DRP, which may drop longer frames.
+
+Not tried on the router.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ...ha-en7523-no-long-packets-into-PPPoE.patch | 198 ++++++++++++++++++
+ 1 file changed, 198 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/948-03-net-airoha-en7523-no-long-packets-into-PPPoE.patch
+
+diff --git a/target/linux/airoha/patches-6.18/948-03-net-airoha-en7523-no-long-packets-into-PPPoE.patch b/target/linux/airoha/patches-6.18/948-03-net-airoha-en7523-no-long-packets-into-PPPoE.patch
+new file mode 100644
+index 0000000..5b4ead7
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/948-03-net-airoha-en7523-no-long-packets-into-PPPoE.patch
+@@ -0,0 +1,198 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Mon, 28 Dec 2026 19:40:00 +0530
++Subject: [PATCH] net: airoha: en7523: no long packets into PPPoE, and show the session
++
++1492 bytes fit into PPPoE on a normal Ethernet line. The PPE compares the length
++of a frame with a limit that is wide enough for 1500 bytes, so it would send IP
++packets of 1493 to 1500 bytes too, as frames that are too long. In software the
++kernel splits them or answers "too big". For TCP the firewall sets the size of
++the segments, so this is about UDP: flows other than TCP into PPPoE stay in
++software. The way back, out of PPPoE, stays in hardware. ppe_pppoe_udp=1 gives
++all of them to the PPE.
++
++If the limit can be set for PPPoE alone is not known. The PPE has seven of them.
++The stock firmware sets them like the EN7581 driver, by the port that a frame
++leaves through, but calls them by VLAN layer when it prints them. The new file
++"mtu" in debugfs shows them and changes one, to find it out on the router.
++Frames over the limit go to the CPU, as far as is known. The line "drop" in it is
++the register in front of the limits, only to look at: the stock hw_nat.ko prints it
++as PPE_MTU_DRP and never writes it. By its name longer frames are dropped.
++
++The files "bind" and "entries" show the PPPoE session and, for IPv6, the whole
++source address.
++
++Not run on hardware yet.
++---
++ drivers/net/ethernet/airoha/airoha_ppe.c         |   13 +++
++ drivers/net/ethernet/airoha/airoha_ppe_debugfs.c |   88 ++++++++++++++++++++++
++ 2 files changed, 99 insertions(+), 2 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -34,6 +34,10 @@ MODULE_PARM_DESC(ppe, "EN7523: hardware
++ static bool airoha_ppe_wifi_wanted;
++ static struct airoha_ppe *airoha_ppe_running; /* under flow_offload_mutex */
++ 
+++static bool airoha_ppe_pppoe_udp;
+++module_param_named(ppe_pppoe_udp, airoha_ppe_pppoe_udp, bool, 0644);
+++MODULE_PARM_DESC(ppe_pppoe_udp, "EN7523: hardware NAT also for UDP into PPPoE, packets over 1492 bytes go out too long");
+++
++ static const struct rhashtable_params airoha_flow_table_params = {
++ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
++ 	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
++@@ -1936,6 +1940,15 @@ static int airoha_ppe_flow_offload_repla
++ 		}
++ 	}
++ 
+++	/* 1492 bytes fit into PPPoE. The limit of the PPE is wide enough for
+++	 * 1500, so it would send the longer ones too, as far as is known. The
+++	 * kernel splits them or answers "too big". For TCP the firewall has set
+++	 * the size of the segments.
+++	 */
+++	if (airoha_is(eth, en7523) && data.pppoe.num &&
+++	    l4proto != IPPROTO_TCP && !READ_ONCE(airoha_ppe_pppoe_udp))
+++		return -EOPNOTSUPP;
+++
++ 	if (!is_valid_ether_addr(data.eth.h_source) ||
++ 	    !is_valid_ether_addr(data.eth.h_dest)) {
++ 		/* every flow into a tunnel, for one */
++--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++@@ -4,6 +4,7 @@
++  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
++  */
++ 
+++#include "airoha_regs.h"
++ #include "airoha_eth.h"
++ 
++ static void airoha_debugfs_ppe_print_tuple(struct seq_file *m,
++@@ -230,6 +231,7 @@ static int airoha_ppe_debugfs_foe_show(s
++ 		struct airoha_foe_entry *hwe;
++ 		u32 type, state, ib2, data;
++ 		bool ipv6 = false;
+++		u16 pppoe_id = 0;
++ 
++ 		hwe = airoha_ppe_foe_get_entry(ppe, i);
++ 		if (!hwe)
++@@ -305,11 +307,17 @@ static int airoha_ppe_debugfs_foe_show(s
++ 			ib2 = hwe->ipv6.ib2;
++ 			l2 = &hwe->ipv6.l2;
++ 			*((__be16 *)&h_source[4]) = 0;
+++			if (airoha_is(ppe->eth, en7523)) {
+++				*((__be16 *)&h_source[4]) =
+++					cpu_to_be16(hwe->ipv6.src_mac_lo);
+++				pppoe_id = hwe->ipv6.pppoe_id;
+++			}
++ 		} else {
++ 			data = hwe->ipv4.data;
++ 			ib2 = hwe->ipv4.ib2;
++ 			l2 = &hwe->ipv4.l2.common;
++ 			*((__be16 *)&h_source[4]) = cpu_to_be16(hwe->ipv4.l2.src_mac_lo);
+++			pppoe_id = hwe->ipv4.l2.pppoe_id;
++ 		}
++ 
++ 		airoha_ppe_foe_entry_get_stats(ppe, i, &stats);
++@@ -319,10 +327,10 @@ static int airoha_ppe_debugfs_foe_show(s
++ 		*((__be32 *)h_source) = cpu_to_be32(l2->src_mac_hi);
++ 
++ 		seq_printf(m, " eth=%pM->%pM etype=%04x data=%08x"
++-			      " vlan=%d,%d ib1=%08x ib2=%08x"
+++			      " vlan=%d,%d pppoe=%d ib1=%08x ib2=%08x"
++ 			      " packets=%llu bytes=%llu\n",
++ 			   h_source, h_dest, l2->etype, data,
++-			   l2->vlan1, l2->vlan2, hwe->ib1, ib2,
+++			   l2->vlan1, l2->vlan2, pppoe_id, hwe->ib1, ib2,
++ 			   stats.packets, stats.bytes);
++ 	}
++ 
++@@ -368,6 +376,80 @@ static int airoha_ppe_debugfs_guard_show
++ }
++ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_guard);
++ 
+++/* The seven limits for the length of a frame. Nobody has said in public if they
+++ * are for the ways out or for the number of VLAN tags, nor what they count. To
+++ * find out: "<number> <bytes>" changes one, until the driver writes it again.
+++ */
+++#define EN7523_PPE_NUM_MTU	7
+++/* In front of them, PPE_MTU_DRP in the stock firmware: only to look at. By its name
+++ * it drops longer frames, instead of giving them to the CPU.
+++ */
+++#define EN7523_PPE_MTU_DROP	0x0f00
+++
+++static int airoha_ppe_debugfs_mtu_show(struct seq_file *m, void *private)
+++{
+++	struct airoha_ppe *ppe = m->private;
+++	int i;
+++
+++	for (i = 0; i < EN7523_PPE_NUM_MTU; i++) {
+++		u32 val = airoha_fe_rr(ppe->eth, REG_PPE_MTU(0, i));
+++
+++		val &= FP_EGRESS_MTU_MASK(i);
+++		seq_printf(m, "%d %u\n", i, val >> ((i % 2) << 4));
+++	}
+++	seq_printf(m, "drop 0x%08x\n", airoha_fe_rr(ppe->eth, EN7523_PPE_MTU_DROP));
+++
+++	return 0;
+++}
+++
+++static int airoha_ppe_debugfs_mtu_open(struct inode *inode, struct file *file)
+++{
+++	return single_open(file, airoha_ppe_debugfs_mtu_show, inode->i_private);
+++}
+++
+++static int airoha_ppe_debugfs_mtu_set(struct airoha_ppe *ppe, const char *text)
+++{
+++	unsigned int i, len;
+++
+++	if (sscanf(text, "%u %u", &i, &len) != 2 || i >= EN7523_PPE_NUM_MTU ||
+++	    len < 1000 || len > 2048)
+++		return -EINVAL;
+++
+++	mutex_lock(&flow_offload_mutex);
+++	airoha_fe_rmw(ppe->eth, REG_PPE_MTU(0, i), FP_EGRESS_MTU_MASK(i),
+++		      len << ((i % 2) << 4));
+++	mutex_unlock(&flow_offload_mutex);
+++
+++	return 0;
+++}
+++
+++static ssize_t airoha_ppe_debugfs_mtu_write(struct file *file,
+++					    const char __user *user_buf,
+++					    size_t count, loff_t *ppos)
+++{
+++	struct airoha_ppe *ppe = file_inode(file)->i_private;
+++	char buf[24] = {};
+++	int err;
+++
+++	if (count >= sizeof(buf))
+++		return -EINVAL;
+++	if (copy_from_user(buf, user_buf, count))
+++		return -EFAULT;
+++
+++	err = airoha_ppe_debugfs_mtu_set(ppe, buf);
+++
+++	return err ? err : count;
+++}
+++
+++static const struct file_operations airoha_ppe_debugfs_mtu_fops = {
+++	.owner = THIS_MODULE,
+++	.open = airoha_ppe_debugfs_mtu_open,
+++	.read = seq_read,
+++	.write = airoha_ppe_debugfs_mtu_write,
+++	.llseek = seq_lseek,
+++	.release = single_release,
+++};
+++
++ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
++ {
++ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
++@@ -380,6 +462,8 @@ int airoha_ppe_debugfs_init(struct airoh
++ 	if (airoha_is(ppe->eth, en7523)) {
++ 		debugfs_create_file("guard", 0444, ppe->debugfs_dir, ppe,
++ 				    &airoha_ppe_debugfs_guard_fops);
+++		debugfs_create_file("mtu", 0600, ppe->debugfs_dir, ppe,
+++				    &airoha_ppe_debugfs_mtu_fops);
++ 		debugfs_create_atomic_t("keepalive_drops", 0444,
++ 					ppe->debugfs_dir, &ppe->keepalive_drops);
++ 	}
+-- 
+2.56.1
+

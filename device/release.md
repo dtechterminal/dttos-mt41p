@@ -1,0 +1,76 @@
+> **Before you install**
+>
+> - **Experimental, and tried on one single router**: a GX Group MT41P ("Moksha T41 PRO", hardware 1.0) with the stock firmware MayaOS `MT41P_V2.5`. Do not install it on a router that you need. Another hardware version can have other parts inside: the [install steps](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/README.md#install) show how to compare yours.
+> - **It runs warm**: on that router the CPU had 71 °C idle, the WiFi chip 84 to 86 °C with both bands sending and 95 to 100 °C during fast downloads on 5 GHz. That one counts as critical from 110 °C, and the driver asks it to protect itself at 120 °C (read in the code, never seen). Nothing slows the CPU down or switches it off. Leave the router in the open. There was no long run with WiFi yet.
+> - **These files have run on that router**, on 2026-12-29: the first install out of the stock firmware, an upgrade with settings, three restarts, and three crashes on purpose, after which the stock firmware came up. The stock firmware's parts of the flash were unchanged after each step. Hardware NAT with plain IPv4 passed 927 to 937 Mbit/s over one connection. WiFi was on for five minutes on both bands, without a device. What is said about the use of WiFi below was seen with earlier images.
+> - **The fibre and the phone socket do not work.** Take the fibre out, put the caps on, and leave it out whenever DTTOS runs or starts, also during restarts. Software holds the laser off, and nobody has measured whether that is enough.
+> - So the Internet has to come from another box, over a LAN socket. That was tried on a PC only.
+> - **You need a root shell (SSH) on the stock firmware, a complete backup of the flash, and a Linux PC** on a LAN cable. How to get the shell is not described here. Do not begin without the backup: nobody else's can replace yours, it holds your router's own calibration.
+> - **There is no way back over a serial cable.** The boot loader takes no key. If both firmware banks or the boot loader are damaged, we know of no way to save the router.
+> - **Your stock firmware has to run from bank 2.** DTTOS overwrites bank 1. If yours runs from bank 1 the tools stop, and nobody has tried a way around that.
+> - **There is no one-line installer.** `install.sh` installs nothing. Never give any of these files to the upgrade page of the stock firmware.
+> - **WiFi is off at the first start. Keep a computer connected to a LAN socket**: when no device on the LAN answers within 10 minutes, the router goes back to the stock firmware. The address is http://192.168.201.1. There is no password until the setup page sets one, so connect nothing else before that.
+
+### Going back to the stock firmware
+
+It stays in bank 2, and DTTOS does not write there.
+
+- **By hand**: `boot-guard stock` over SSH. First take the cable of the box with the Internet out of its LAN socket: stock uses that socket for its LAN and gives out addresses there.
+- **By itself**: when the boot loader refuses the image, when the kernel hangs or crashes at the start, when the system hangs, and when nobody can reach the router at its first start. Seen on the one router, partly with earlier images: a refused image, a test program that hangs in place of the kernel, a forced crash, a hung system, and a start that nobody confirmed. With an image that stays, the first start that nobody can reach was tried on a PC only. After three crashes in a row the restart after them leads to stock: seen there, too.
+- **When a start is cut off in its first minute or so**, stock comes up. Seen on the router with a hard reset in place of the power cut, on a PC with the power cut, too.
+- **Not by itself**:
+  - when the WiFi chip has frozen. If nothing answers for five minutes, pull the plug, wait half a minute, plug it in again;
+  - when your own settings lock you out, for example with a firewall rule. What to do then: "Settings that lock OpenWrt out" in [the way back](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/notes/way-back.md#an-image-that-may-write-the-flash), tried on a PC only;
+  - when bank 2 is damaged. Then do not restart, and read [the way back](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/notes/way-back.md) first.
+- **The stock firmware then has no WiFi.** The install sets the boot loader's variable `extra`, which keeps stock's WiFi driver out: that driver hangs when the WiFi chip has failed. To bring WiFi back, pull the plug for half a minute, then run `tools/stock-wifi.sh on` from the repository. Do that before a factory reset or an upgrade of the stock firmware.
+
+### What works, and what does not
+
+| | |
+|---|---|
+| Seen on the one router | web UI and setup page, one LAN socket at 1 Gbit/s, NAT with plain IPv4, WiFi on both bands with one phone close by, settings that stay, upgrades from the command line |
+| On a PC only | Internet on a LAN socket, guest network, USB disk, VPN (WireGuard), ad blocking, the upgrade from the web UI |
+| Never tried | the other three LAN sockets, USB with a device, several WiFi devices for days, port forwarding, firewall policies, blocking a device. With hardware NAT on, the open connections of a blocked device may go on |
+| Wrong | the usage per device: too low while hardware NAT is on |
+| Settings | after a fault of the flash nothing is saved until the next restart, and only `boot-guard status` over SSH says so |
+| **Take care** | PPPoE, a VLAN tag, IPv6 or an MTU below 1500 to your provider: switch **hardware NAT** off in the setup page, under "Performance". It is on by default. The switch takes effect at the next restart. On the router hardware NAT was tried with plain IPv4 only. VLAN tags, PPPoE and IPv6 were corrected on a PC and not measured. For an MTU below 1500 there is no correction yet |
+| Switched off | WiFi through the hardware (WED). It is in the image and not finished. Leave it off |
+| Does not work | fibre, phone, bridge mode |
+
+The whole list: [features and their state](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/notes/parity.md).
+
+### Which file is for what
+
+| File | For |
+|---|---|
+| `...-squashfs-boot.itb` | first install: the kernel, for bank 1 |
+| `...-squashfs-rootfs.squashfs` | first install: the system, for bank 1 |
+| `kernel.config` | first install: `tools/try-image.sh` checks the image with it |
+| `...-squashfs-sysupgrade.bin` | upgrade, **only** on an MT41P that already runs DTTOS |
+| `install.sh` | names the release for the updater. It installs nothing |
+| `LICENSE.mediatek-firmware` | the licence of the WiFi chip's firmware in the image |
+| `SHA256SUMS` | check sums of the files above. Compare them before you begin |
+| `...-sources.tar` | the source archives that the build has downloaded. Not needed for the install |
+
+**First install:** the [steps in the README](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/README.md#install), all of them, in that order.
+
+**Upgrade:** save a backup of the settings on your PC, take the cable of the box with the Internet out, keep a computer on the LAN, then use `sysupgrade` with the `sysupgrade.bin` file ([step 10](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/README.md#10-upgrade)). The web UI does not offer a pre-release. Do not pull the plug meanwhile. If the power does go, stock should come up: on the router it did after a hard reset in the middle of the upgrade, on a PC after a power cut at each of many moments. Then install again from stock: until that is done, stock's program for the fibre does not start.
+
+### Source, licences and names
+
+This is a modified build based on OpenWrt. **It is not an official OpenWrt build.** Please report faults [in this repository](https://github.com/dtechterminal/dttos-mt41p/issues), not to OpenWrt.
+
+The source of these files is in the archive `...-sources.tar` (what the build has downloaded) and in
+
+- [this repository](https://github.com/dtechterminal/dttos-mt41p) at the tag of this release,
+- [DTTOS-wrt-main](https://github.com/dtechterminal/DTTOS-wrt-main) at the commit in the file `parent.lock` of that tag (branch `feat/airoha-en7523`),
+- [OpenWrt](https://github.com/openwrt/openwrt) at `b1a5dd519a2a62de7b2103972f7fe102ef279925`,
+- the package feeds, as pinned in the parent's `configs/feeds.conf`: [packages](https://github.com/openwrt/packages) `6660c30523693f7c229b70366b642b6d54fa2082`, [luci](https://github.com/openwrt/luci) `39d730bd1e6a32f8503e93ae5248e7ffdb13b86c`, [routing](https://github.com/openwrt/routing) `235caee63b9e170eb9241166d48fb9f7b6f7a1ae`, [telephony](https://github.com/openwrt/telephony) `06feffc2c154993f555b43756ef7db6dd7e58225`, [video](https://github.com/openwrt/video) `dcc17f1e849233246aac8f3233e0a2e04213f993`, and the web UI [luci-cortex](https://github.com/dtechterminal/luci-cortex) `7321857138e521f821f0a1f684a945595bd6b820`.
+
+`./build.sh prepare build bundle` in this repository fetches all of it and builds the image.
+
+DTTOS is GPL-2.0. Each package in the image has the licence of its project. The firmware of the WiFi chip is MediaTek's, unchanged from [mt76](https://github.com/openwrt/mt76), and not open source: its terms are in `LICENSE.mediatek-firmware`.
+
+**Some things go to other servers**: the names that your devices look up go to Cloudflare and Google (encrypted DNS), and the web UI loads pictures of your devices and the logo of your provider from Ubiquiti (`static.ui.com`). The [README](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/README.md#what-goes-to-other-servers) has the list, and where to switch each off.
+
+OpenWrt is a registered trademark of Software Freedom Conservancy. UniFi and Ubiquiti are trademarks of Ubiquiti Inc. GX, Moksha, MayaOS, MediaTek, Airoha and all other names belong to their owners and are used only to say what is meant. DTTOS is not affiliated with or endorsed by any of them.

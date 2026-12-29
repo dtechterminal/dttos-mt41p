@@ -1,0 +1,26 @@
+#!/bin/sh /etc/rc.common
+# The lamp shows whether there is an Internet connection: /usr/libexec/mt41p-lamp
+# "/etc/init.d/mt41p-lamp disable" and "stop" switch it off.
+
+START=96
+USE_PROCD=1
+
+start_service() {
+	procd_open_instance
+	procd_set_param command /usr/libexec/mt41p-lamp
+	procd_set_param respawn
+	procd_close_instance
+}
+
+service_stopped() {
+	/usr/libexec/mt41p-lamp off
+}
+
+service_triggers() {
+	procd_add_reload_trigger system
+}
+
+reload_service() {
+	stop
+	start
+}

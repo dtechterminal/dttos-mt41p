@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 02:22:18 +0530
+Subject: [PATCH 15/16] airoha: en7523: MT41P: a second FIT configuration
+
+With a lost environment U-Boot goes back to a built-in one, asks bank 1 for
+"en7523-sutlej" and has no fallback. The image had no configuration of that
+name, so the router would have restarted for ever.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ target/linux/airoha/image/en7523.mk | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/target/linux/airoha/image/en7523.mk b/target/linux/airoha/image/en7523.mk
+index 33ca4d8..9d4775e 100644
+--- a/target/linux/airoha/image/en7523.mk
++++ b/target/linux/airoha/image/en7523.mk
+@@ -24,6 +24,13 @@ define Build/mt41p-boot-guard
+ 	rm -f $@.guard $@.guard.elf
+ endef
+ 
++# When U-Boot has lost its environment it asks for "en7523-sutlej", the name in
++# its built-in one, for ever. So the same config is there under that name too.
++define Build/mt41p-second-config
++	sed -i '/default = "$(DEVICE_DTS_CONFIG)";/a \		en7523-sutlej { kernel = "kernel-1"; fdt = "fdt-1"; };' $@.its
++	[ $$(grep -c 'en7523-sutlej {' $@.its) = 1 ]
++endef
++
+ # U-Boot asks for the config by name, unpacks the kernel to at most 16 MiB and
+ # reads it from one UBI volume, the root file system from another.
+ # The spare 4 KiB block after the root file system is where the overlay is
+@@ -36,7 +43,8 @@ define Device/gxgroup_mt41p
+   DEVICE_PACKAGES := kmod-mt7915e kmod-mt7916-firmware kmod-usb-xhci-mtk \
+ 	wpad-basic-mbedtls
+   KERNEL := kernel-bin | mt41p-boot-guard | check-size 16777215 | lzma | \
+-	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
++	fit-its lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb | \
++	mt41p-second-config | fit-image lzma
+   KERNEL_INITRAMFS := $$(KERNEL)
+   IMAGES := boot.itb rootfs.squashfs sysupgrade.bin
+   IMAGE/boot.itb := append-kernel
+-- 
+2.56.1
+

@@ -1,0 +1,1130 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 01:15:00 +0530
+Subject: [PATCH 14/14] airoha: en7523: hardware NAT, off by default
+
+The packet engine forwards the packets of a connection once the CPU has seen
+its first ones. The driver gave up on it when there was no firmware for the
+network processor, which this chip can do without. Four of the six patches
+come from https://github.com/Sirherobrine23/airoha_kernel; the registers get
+what the stock firmware of the GX Group MT41P writes.
+
+It is off until somebody writes Y to /sys/module/airoha_eth/parameters/ppe. On
+the MT41P an IPv4 NAT hairpin on one switch port ran at 936 Mbit/s with the CPU
+at 0 to 1 %. IPv6, PPPoE, VLAN tags and a WAN on a port of its own have not been
+tried. See the text of 939-02.
+
+The EN7523 has no counter per connection, so usage figures per device
+(nlbwmon) miss what the hardware forwards.
+
+Also: ethtool -C for the receive interrupts, off by default as well.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ...-en7523-hardware-NAT-without-the-NPU.patch | 163 ++++++
+ ...t-up-the-PPE-like-the-stock-firmware.patch | 494 ++++++++++++++++++
+ ...n7523-source-address-of-IPv6-entries.patch |  53 ++
+ ...op-the-PPE-before-its-table-is-freed.patch |  28 +
+ ...a-en7523-switch-for-the-hardware-NAT.patch | 152 ++++++
+ ...roha-support-RX-interrupt-coalescing.patch | 167 ++++++
+ 6 files changed, 1057 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/939-01-net-airoha-en7523-hardware-NAT-without-the-NPU.patch
+ create mode 100644 target/linux/airoha/patches-6.18/939-02-net-airoha-en7523-set-up-the-PPE-like-the-stock-firmware.patch
+ create mode 100644 target/linux/airoha/patches-6.18/939-03-net-airoha-en7523-source-address-of-IPv6-entries.patch
+ create mode 100644 target/linux/airoha/patches-6.18/939-04-net-airoha-en7523-stop-the-PPE-before-its-table-is-freed.patch
+ create mode 100644 target/linux/airoha/patches-6.18/939-05-net-airoha-en7523-switch-for-the-hardware-NAT.patch
+ create mode 100644 target/linux/airoha/patches-6.18/939-06-net-airoha-support-RX-interrupt-coalescing.patch
+
+diff --git a/target/linux/airoha/patches-6.18/939-01-net-airoha-en7523-hardware-NAT-without-the-NPU.patch b/target/linux/airoha/patches-6.18/939-01-net-airoha-en7523-hardware-NAT-without-the-NPU.patch
+new file mode 100644
+index 0000000000..0b98b60f90
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/939-01-net-airoha-en7523-hardware-NAT-without-the-NPU.patch
+@@ -0,0 +1,163 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Benjamin Larsson <banan@ludd.ltu.se>
++Date: Sun, 14 Jun 2026 21:00:00 +0200
++Subject: [PATCH] net: airoha: en7523: hardware NAT without the NPU
++
++The setup of the PPE gave up when there was no firmware for the network
++processor. The EN7523 does not need it: the CPU can write the entries.
++
++- Set the hardware up without it, and once only.
++- The limit for the frame size counts the whole frame. With VLAN tags or
++  PPPoE every full-size frame went to the CPU.
++- PORT_AG picks a group of counters here. 0, as in the stock firmware: the
++  chip has no other group.
++- The PPE makes entries of its own and counts packets in them. Fill those as
++  well as the empty ones.
++
++Link: https://github.com/Sirherobrine23/airoha_kernel/commit/12c1cea8370d713152125e93a0611ac21091d4c5
++Signed-off-by: Benjamin Larsson <banan@ludd.ltu.se>
++Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
++[only these four parts of the commit, for the EN7523 alone; the size of an
++entry stays at 80 bytes; the NPU is not even asked for]
++[known limit: the frame size is one for the port, not for each flow, so over
++PPPoE a packet of 1493 to 1500 bytes would be sent too long, no "too big"]
++---
++ drivers/net/ethernet/airoha/airoha_eth.h |  3 ++
++ drivers/net/ethernet/airoha/airoha_ppe.c | 66 +++++++++++++++++++++----------
++ 2 files changed, 48 insertions(+), 21 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -680,6 +680,9 @@ struct airoha_ppe {
++ 	struct hlist_head *foe_flow;
++ 	u16 *foe_check_time;
++ 
+++	/* EN7523: the hardware is set up, there is no NPU to look at */
+++	bool no_npu_ready;
+++
++ 	struct airoha_foe_stats *foe_stats;
++ 	dma_addr_t foe_stats_dma;
++ 
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -4,6 +4,7 @@
++  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
++  */
++ 
+++#include <linux/if_pppox.h>
++ #include <linux/ip.h>
++ #include <linux/if_vlan.h>
++ #include <linux/ipv6.h>
++@@ -178,7 +179,13 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
++ 		if (netif_running(netdev))
++ 			len = max_t(u32, len, netdev->mtu);
++ 	}
++-	len += VLAN_ETH_HLEN;
+++	/* The EN7523 measures the whole frame. With less, every full-size frame
+++	 * that leaves with VLAN tags or PPPoE goes to the CPU.
+++	 */
+++	if (airoha_is(eth, en7523))
+++		len += ETH_HLEN + 2 * VLAN_HLEN + PPPOE_SES_HLEN + ETH_FCS_LEN;
+++	else
+++		len += VLAN_ETH_HLEN;
++ 
++ 	ppe_id = !airoha_is_lan_gdm_dev(dev) && airoha_ppe_is_enabled(eth, 1);
++ 	index = port->id == AIROHA_GDM4_IDX ? 7 : port->id;
++@@ -512,7 +519,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
++ 	      AIROHA_FOE_IB1_BIND_TTL;
++ 	hwe->ib1 = val;
++ 
++-	val = FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, 0x1f);
+++	val = airoha_is(eth, en7523) ?
+++	      0 : FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, 0x1f);
++ 	if (netdev) {
++ 		struct airoha_wdma_info info = {};
++ 
++@@ -1447,6 +1455,27 @@ airoha_ppe_find_pending_flow_by_skb(struct airoha_ppe *ppe, struct sk_buff *skb)
++ 	return NULL;
++ }
++ 
+++/* The EN7523 picks the entry of a flow in a way the driver does not know, so
+++ * the waiting flows are compared with the packet that came for the entry. It
+++ * is empty, or the PPE has begun to count the packets of this flow in it.
+++ */
+++static void airoha_ppe_en7523_insert_entry(struct airoha_ppe *ppe,
+++					   struct sk_buff *skb,
+++					   u32 sw_idx, bool rx_wlan)
+++{
+++	struct airoha_flow_table_entry *e;
+++
+++	lockdep_assert_held(&ppe_lock);
+++
+++	e = airoha_ppe_find_pending_flow_by_skb(ppe, skb);
+++	if (!e || airoha_ppe_foe_commit_entry(ppe, &e->data, sw_idx, rx_wlan))
+++		return;
+++
+++	hlist_del_init(&e->list);
+++	hlist_add_head(&e->list, &ppe->foe_flow[sw_idx]);
+++	e->hash = sw_idx;
+++}
+++
++ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
++ 					struct sk_buff *skb,
++ 					u32 sw_idx, bool rx_wlan)
++@@ -1468,26 +1497,14 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
++ 	if (state == AIROHA_FOE_STATE_BIND)
++ 		goto unlock;
++ 
++-	if (state == AIROHA_FOE_STATE_INVALID) {
++-		if (airoha_is(ppe->eth, en7523)) {
++-			e = airoha_ppe_find_pending_flow_by_skb(ppe, skb);
++-			if (e) {
++-				int err;
++-
++-				err = airoha_ppe_foe_commit_entry(ppe, &e->data,
++-								  sw_idx, rx_wlan);
++-				if (!err) {
++-					hlist_del_init(&e->list);
++-					hlist_add_head(&e->list,
++-						       &ppe->foe_flow[sw_idx]);
++-					e->hash = sw_idx;
++-				}
++-			}
++-		}
++-
+++	if (airoha_is(ppe->eth, en7523)) {
+++		airoha_ppe_en7523_insert_entry(ppe, skb, sw_idx, rx_wlan);
++ 		goto unlock;
++ 	}
++ 
+++	if (state == AIROHA_FOE_STATE_INVALID)
+++		goto unlock;
+++
++ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
++ 	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
++ 		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
++@@ -2008,10 +2025,17 @@ static int airoha_ppe_wait_for_npu_init(struct airoha_eth *eth)
++ 
++ static int airoha_ppe_offload_setup(struct airoha_eth *eth)
++ {
++-	struct airoha_npu *npu = airoha_ppe_npu_get(eth);
++ 	struct airoha_ppe *ppe = eth->ppe;
++ 	int err, ppe_num_stats_entries;
+++	struct airoha_npu *npu;
+++
+++	if (airoha_is(eth, en7523)) {
+++		airoha_ppe_hw_init(ppe);
+++		ppe->no_npu_ready = true;
+++		return 0;
+++	}
++ 
+++	npu = airoha_ppe_npu_get(eth);
++ 	dev_info(eth->dev, "Setting up PPE offload\n");
++ 	if (IS_ERR(npu))
++ 		return PTR_ERR(npu);
++@@ -2068,7 +2092,7 @@ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
++ 
++ 	mutex_lock(&flow_offload_mutex);
++ 
++-	if (!eth->npu) {
+++	if (!eth->npu && !ppe->no_npu_ready) {
++ 		dev_info(eth->dev, "NPU not attached, setting up offload\n");
++ 		err = airoha_ppe_offload_setup(eth);
++ 	}
+diff --git a/target/linux/airoha/patches-6.18/939-02-net-airoha-en7523-set-up-the-PPE-like-the-stock-firmware.patch b/target/linux/airoha/patches-6.18/939-02-net-airoha-en7523-set-up-the-PPE-like-the-stock-firmware.patch
+new file mode 100644
+index 0000000000..ffd9818198
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/939-02-net-airoha-en7523-set-up-the-PPE-like-the-stock-firmware.patch
+@@ -0,0 +1,494 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 01:10:00 +0530
++Subject: [PATCH] net: airoha: en7523: set up the PPE like the stock firmware
++
++The registers now get what the stock hw_nat.ko of the GX Group MT41P writes.
++Two things differ on purpose: an entry has 80 bytes, because IPv6 needs the
++last word, and 6RD is off. The SRAM holds 256 entries of that size (or 512 of
++64 bytes), so its table is cleared again after the size has been set. Should
++that fail the PPE stays off, the log says so, and no flow is taken.
++
++Measured on the MT41P in December 2026 with an IPv4 NAT hairpin on lan1: the
++chip takes 80 bytes and 256 entries (TB_CFG reads back ee403fbc), both
++directions are bound, and one connection runs at 936 Mbit/s with the CPU at 0
++to 1 %, against 913 to 921 Mbit/s at 96 % in software. Not tried yet: IPv6,
++PPPoE, VLAN tags and a WAN on a port of its own. Commit 12c1cea837 says that
++its EN7523 only worked with 64 bytes, 3c3d13d868 goes back to 80.
++
++On the AN7552 the PPE wrote about 1.2 MB past a table laid out like this one
++(commits 1370ecb8a5 and 7b835b2ea1). In case the EN7523 does so too, the memory
++is large enough for that, 2.5 MB, and has a pattern behind the table.
++/sys/kernel/debug/ppe/guard says whether it is intact, which it was after these
++tests. The memory is taken when the PPE is first set up, no longer at every
++start.
++
++What the PPE sends to the CPU as a second copy, to keep a flow alive, has gone
++out already. Drop it, but only once the PPE has been set up, and count it in
++/sys/kernel/debug/ppe/keepalive_drops: 20 in some minutes of load.
++
++The frame engine routes what is sent to an address of the router. Its range
++now has the next address too, which the switch ports carry, for a WAN on one
++of them. The stock eth.ko asks fe_core.ko for 248 more. The test
++above shows that the range is right for its one port, not for the others.
++
++The log says once what the table and the control register read back.
++
++Based on work by, in the order of the links:
++  Benjamin Larsson <banan@ludd.ltu.se>
++  Matheus Sampaio Queiroga <srherobrine20@gmail.com>
++  AK Sharma <maskachoska@yahoo.com>
++  Ifran Ali <khanu.i.i.k.2000@gmail.com>, from whom the size of the memory is
++
++Link: https://github.com/Sirherobrine23/airoha_kernel/commit/12c1cea8370d713152125e93a0611ac21091d4c5
++Link: https://github.com/Sirherobrine23/airoha_kernel/commit/3c3d13d86873a7474d8c875de983fc8b9ce7f474
++Link: https://github.com/Sirherobrine23/airoha_kernel/commit/1370ecb8a5e6865f88a99f70e7b87c2113ae4242
++Link: https://github.com/Sirherobrine23/airoha_kernel/commit/7b835b2ea11e42cc5dfa8b3020b7efcf5b4bb231
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ drivers/net/ethernet/airoha/airoha_eth.c         |  26 ++-
++ drivers/net/ethernet/airoha/airoha_eth.h         |   5 +
++ drivers/net/ethernet/airoha/airoha_ppe.c         | 198 ++++++++++++++--------
++ drivers/net/ethernet/airoha/airoha_ppe_debugfs.c |  33 ++++
++ drivers/net/ethernet/airoha/airoha_regs.h        |   9 +
++ 5 files changed, 198 insertions(+), 73 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.c
+++++ b/drivers/net/ethernet/airoha/airoha_eth.c
++@@ -134,6 +134,12 @@ static int airoha_set_macaddr(struct airoha_gdm_dev *dev, const u8 *addr)
++ 		return -EINVAL;
++ 	}
++ 
+++	/* The switch ports behind the EN7523 carry the next address, for a WAN
+++	 * on one of them. The stock firmware's range has 248 more.
+++	 */
+++	if (airoha_is(eth, en7523) && lmax < 0xffffff)
+++		lmax++;
+++
++ 	reg = airoha_is_lan_gdm_dev(dev) ? REG_FE_LAN_MAC_H : REG_FE_WAN_MAC_H;
++ 	val = (addr[0] << 16) | (addr[1] << 8) | addr[2];
++ 	airoha_fe_wr(eth, reg, val);
++@@ -1012,6 +1018,15 @@ static bool airoha_qdma_should_check_ppe_skb(struct airoha_eth *eth,
++ 	       reason == AIROHA_PPE_CPU_REASON_FOE_UNHIT;
++ }
++ 
+++/* A second copy of a packet that the PPE has sent on already, to keep the flow
+++ * alive. Nobody knows what the reason means before the PPE is set up.
+++ */
+++static bool airoha_qdma_is_keepalive_copy(struct airoha_eth *eth, u32 reason)
+++{
+++	return airoha_is(eth, en7523) && READ_ONCE(eth->ppe->no_npu_ready) &&
+++	       reason == AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP;
+++}
+++
++ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
++ {
++ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
++@@ -1112,6 +1127,15 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
++ 		reason = airoha_is(eth, en7523) ?
++ 			 FIELD_GET(EN7523_QDMA_ETH_RXMSG_CRSN_MASK, msg1) :
++ 			 FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+++
+++		if (airoha_qdma_is_keepalive_copy(eth, reason)) {
+++			atomic_inc(&eth->ppe->keepalive_drops);
+++			dev_kfree_skb(q->skb);
+++			q->skb = NULL;
+++			done++;
+++			continue;
+++		}
+++
++ 		if (airoha_qdma_foe_entry_is_valid(eth, hash))
++ 			skb_set_hash(q->skb, jhash_1word(hash, 0),
++ 				     PKT_HASH_TYPE_L4);
++@@ -4811,7 +4835,7 @@ static const struct airoha_eth_soc_data en7523_soc_data = {
++ 	.num_ppe = 1,
++ 	.irq_banks = 2,
++ 	.ppe_stats_entries = 0,
++-	.ppe_sram_entries = 512,
+++	.ppe_sram_entries = 256,	/* of 80 bytes, or 512 of 64 bytes */
++ 	.ppe_dram_entries = 16 * 1024,
++ 	.ops = {
++ 		.get_sport = airoha_en7523_get_sport,
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -87,6 +87,8 @@
++ #define QDMA_METER_GROUP(_n)		(((_n) >> 8) & 0x3)
++ 
++ #define PPE_ENTRY_SIZE			80
+++/* EN7523: fills the memory behind the table. As an entry it would be invalid. */
+++#define EN7523_PPE_GUARD		0xc5
++ #define PPE_RAM_NUM_ENTRIES_SHIFT(_n)	((_n) == 512 ? 7 : __ffs((_n) >> 10))
++ 
++ #define MTK_HDR_LEN			4
++@@ -666,6 +668,7 @@ struct airoha_gdm_port {
++ #define AIROHA_PPE_CPU_REASON_FOE_UNHIT			0x0d
++ #define AIROHA_PPE_CPU_REASON_HIT_UNBIND		0x0e
++ #define AIROHA_PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED	0x0f
+++#define AIROHA_PPE_CPU_REASON_KEEPALIVE_DUP		0x15
++ 
++ struct airoha_ppe {
++ 	struct airoha_ppe_dev dev;
++@@ -673,6 +676,7 @@ struct airoha_ppe {
++ 
++ 	void *foe;
++ 	dma_addr_t foe_dma;
+++	u32 foe_size;
++ 
++ 	struct rhashtable l2_flows;
++ 	struct hlist_head pending_flows;
++@@ -682,6 +686,7 @@ struct airoha_ppe {
++ 
++ 	/* EN7523: the hardware is set up, there is no NPU to look at */
++ 	bool no_npu_ready;
+++	atomic_t keepalive_drops;
++ 
++ 	struct airoha_foe_stats *foe_stats;
++ 	dma_addr_t foe_stats_dma;
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -72,6 +72,8 @@ static u32 airoha_ppe_get_total_sram_num_entries(struct airoha_ppe *ppe)
++ static u32 airoha_ppe_get_num_entries_shift(u32 entries)
++ {
++ 	switch (entries) {
+++	case 256:
+++		return 6;
++ 	case 512:
++ 		return 7;
++ 	default:
++@@ -196,6 +198,72 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
++ 		      __field_prep(FP_EGRESS_MTU_MASK(index), len));
++ }
++ 
+++/* What the stock firmware's hw_nat.ko writes, read from its code. Changed: 80
+++ * bytes for an entry, which IPv6 needs, so that the SRAM holds 256 of them and
+++ * not 512, and no 6RD. Bits outside the mask keep the hardware's default.
+++ */
+++static const struct {
+++	u32 reg;
+++	u32 mask;
+++	u32 val;
+++} en7523_ppe_setup[] = {
+++	{ REG_PPE_TB_CFG(0), 0xfff0ffbf,
+++	  EN7523_PPE_SRAM_TABLE_EN_MASK | EN7523_PPE_DRAM_TABLE_EN_MASK |
+++	  EN7523_PPE_SRAM_HASH1_EN_MASK | PPE_TB_CFG_FIN_FAST_RP_MASK |
+++	  FIELD_PREP_CONST(PPE_SRAM_TB_NUM_ENTRY_MASK, 6) |
+++	  FIELD_PREP_CONST(EN7523_PPE_SRAM_HASH1_MODE_MASK, 1) |
+++	  FIELD_PREP_CONST(PPE_TB_CFG_KEEPALIVE_MASK, 3) |
+++	  PPE_TB_CFG_AGE_TCP_FIN_MASK | PPE_TB_CFG_AGE_UDP_MASK |
+++	  PPE_TB_CFG_AGE_TCP_MASK | PPE_TB_CFG_AGE_UNBIND_MASK |
+++	  PPE_TB_CFG_AGE_NON_L4_MASK |
+++	  FIELD_PREP_CONST(PPE_TB_CFG_SEARCH_MISS_MASK, 3) |
+++	  PPE_TB_ENTRY_SIZE_MASK |
+++	  FIELD_PREP_CONST(PPE_DRAM_TB_NUM_ENTRY_MASK, 4) },
+++	{ REG_PPE_TB_HASH_CFG(0), 0xf1000000, 0x31000000 },
+++	{ REG_PPE_PPE_FLOW_CFG(0), ~0, 0x06bbf3c0 },
+++	{ REG_PPE_IP_PROTO_CHK(0), ~0, 0x000f000f },
+++	/* TCP, UDP, IPv6 and IPv4 in IPv4, ICMP, ICMPv6 */
+++	{ REG_PPE_IP_PROT(0, 0), ~0, 0x04291106 },
+++	{ REG_PPE_IP_PROT(0, 1), ~0, 0x00003a01 },
+++	{ REG_PPE_IP_PROT(0, 2), ~0, 0 },
+++	{ REG_PPE_IP_PROT(0, 3), ~0, 0 },
+++	/* at 0, the PPE makes no entries of its own */
+++	{ REG_PPE_BIND_LIMIT0(0),
+++	  PPE_BIND_LIMIT0_HALF_MASK | PPE_BIND_LIMIT0_QUARTER_MASK, 0x0fa00fa0 },
+++	{ REG_PPE_BIND_LIMIT1(0),
+++	  PPE_BIND_LIMIT1_NON_L4_MASK | PPE_BIND_LIMIT1_FULL_MASK, 0x00011f40 },
+++	{ REG_PPE_KEEPALIVE(0), ~0, 0x01010001 },
+++	{ REG_PPE_UNBIND_AGE(0),
+++	  PPE_UNBIND_AGE_MIN_PACKETS_MASK | PPE_UNBIND_AGE_DELTA_MASK, 0x03e80003 },
+++	/* bridged frames, but not of the two VLAN types, IPv4 and IPv6 */
+++	{ REG_PPE_L2B(0), ~0, 0x001d077f },
+++	{ REG_PPE_L2B_ETYPE_EN(0), 0x0000001f, 0x0000001b },
+++	{ REG_PPE_L2B_ETYPE(0, 0), ~0, 0x88a88100 },
+++	{ REG_PPE_L2B_ETYPE(0, 1), 0xffff0000, 0x08000000 },
+++	{ REG_PPE_L2B_ETYPE(0, 2), 0x0000ffff, 0x000086dd },
+++	/* the longest frame for each way out */
+++	{ REG_PPE_MTU(0, 0), ~0, 0x07d407d0 },
+++	{ REG_PPE_MTU(0, 2), ~0, 0x07dc07d8 },
+++	{ REG_PPE_MTU(0, 4), ~0, 0x07e407e0 },
+++	{ REG_PPE_MTU(0, 6), 0x0000ffff, 0x000007e8 },
+++	/* all but the bit that switches it on */
+++	{ REG_PPE_GLO_CFG(0), 0x0003837e, 0x00038342 },
+++};
+++
+++static int airoha_ppe_flush_sram_entries(struct airoha_ppe *ppe);
+++
+++static int airoha_ppe_en7523_setup(struct airoha_ppe *ppe)
+++{
+++	int i;
+++
+++	for (i = 0; i < ARRAY_SIZE(en7523_ppe_setup); i++)
+++		airoha_fe_rmw(ppe->eth, en7523_ppe_setup[i].reg,
+++			      en7523_ppe_setup[i].mask, en7523_ppe_setup[i].val);
+++
+++	/* Once more, the size of an entry has changed */
+++	return airoha_ppe_flush_sram_entries(ppe);
+++}
+++
++ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
++ {
++ 	u32 sram_ppe_num_data_entries = ppe->eth->soc->ppe_sram_entries, sram_num_entries;
++@@ -233,70 +301,6 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
++ 			      FIELD_PREP(PPE_BIND_AGE1_DELTA_TCP, 60));
++ 
++ 		switch (eth->soc->version) {
++-		case en7523:
++-			/**
++-			 * the en7523 support for 64 and 80 bytes, current use 80 bytes for ppe
++-			 * 0 = 64 Bytes
++-			 * 1 = 80 Bytes
++-			 */
++-
++-			airoha_fe_rmw(eth, REG_PPE_TB_CFG(i),
++-				      EN7523_PPE_SRAM_TABLE_EN_MASK |
++-				      EN7523_PPE_SRAM_HASH1_EN_MASK |
++-				      EN7523_PPE_DRAM_TABLE_EN_MASK |
++-				      EN7523_PPE_SRAM_HASH0_MODE_MASK |
++-				      EN7523_PPE_SRAM_HASH1_MODE_MASK |
++-				      EN7523_PPE_DRAM_HASH0_MODE_MASK,
++-				      FIELD_PREP(EN7523_PPE_SRAM_TABLE_EN_MASK, 1) |
++-				      FIELD_PREP(EN7523_PPE_SRAM_HASH1_EN_MASK, 1) |
++-				      FIELD_PREP(EN7523_PPE_DRAM_TABLE_EN_MASK, 1) |
++-				      FIELD_PREP(EN7523_PPE_SRAM_HASH0_MODE_MASK, 3) |
++-				      FIELD_PREP(EN7523_PPE_SRAM_HASH1_MODE_MASK, 1) |
++-				      FIELD_PREP(EN7523_PPE_DRAM_HASH0_MODE_MASK, 3));
++-
++-			airoha_fe_rmw(eth, REG_PPE_TB_CFG(i),
++-				      PPE_SRAM_TB_NUM_ENTRY_MASK |
++-				      PPE_DRAM_TB_NUM_ENTRY_MASK |
++-				      PPE_TB_CFG_SEARCH_MISS_MASK |
++-				      PPE_TB_CFG_KEEPALIVE_MASK |
++-				      PPE_TB_CFG_AGE_TCP_FIN_MASK |
++-				      PPE_TB_CFG_AGE_UDP_MASK |
++-				      PPE_TB_CFG_AGE_TCP_MASK |
++-				      PPE_TB_CFG_AGE_UNBIND_MASK |
++-				      PPE_TB_CFG_AGE_NON_L4_MASK |
++-				      PPE_TB_CFG_AGE_PREBIND_MASK |
++-				      PPE_TB_ENTRY_SIZE_MASK,
++-				      FIELD_PREP(PPE_TB_CFG_SEARCH_MISS_MASK, 3) |
++-				      FIELD_PREP(PPE_TB_CFG_KEEPALIVE_MASK, 3) |
++-				      FIELD_PREP(PPE_TB_ENTRY_SIZE_MASK, 1) |
++-				      PPE_TB_CFG_AGE_TCP_FIN_MASK |
++-				      PPE_TB_CFG_AGE_UDP_MASK |
++-				      PPE_TB_CFG_AGE_TCP_MASK |
++-				      PPE_TB_CFG_AGE_UNBIND_MASK |
++-				      PPE_TB_CFG_AGE_NON_L4_MASK |
++-				      PPE_TB_CFG_AGE_PREBIND_MASK |
++-				      FIELD_PREP(PPE_SRAM_TB_NUM_ENTRY_MASK, sram_ppe_num_data_entries) |
++-				      FIELD_PREP(PPE_DRAM_TB_NUM_ENTRY_MASK, dram_num_entries));
++-
++-			if (FIELD_GET(PPE_SRAM_TB_NUM_ENTRY_MASK,
++-				      airoha_fe_rr(eth, REG_PPE_TB_CFG(i))) != sram_ppe_num_data_entries) {
++-				u32 tb_cfg = airoha_fe_rr(eth, REG_PPE_TB_CFG(i));
++-
++-				dev_warn(eth->dev,
++-					 "EN7523 PPE%d SRAM size mismatch: wrote %u, read %lu, TB_CFG=%08x\n",
++-					 i, sram_ppe_num_data_entries,
++-					 FIELD_GET(PPE_SRAM_TB_NUM_ENTRY_MASK, tb_cfg),
++-					 tb_cfg);
++-			}
++-
++-			airoha_fe_set(eth, REG_PPE_PPE_FLOW_CFG(i),
++-				      PPE_FLOW_CFG_IP4_NAPT_MASK |
++-				      PPE_FLOW_CFG_IP4_NAT_MASK |
++-				      PPE_FLOW_CFG_IP6_3T_ROUTE_MASK |
++-				      PPE_FLOW_CFG_IP6_5T_ROUTE_MASK |
++-				      PPE_FLOW_CFG_L2_BRIDGE_MASK);
++-
++-			break;
++ 		case en7581:
++ 		case an7583:
++ 			airoha_fe_rmw(eth, REG_PPE_TB_HASH_CFG(i),
++@@ -354,6 +358,10 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
++ 		airoha_fe_clear(eth, REG_PPE_PPE_FLOW_CFG(i),
++ 				PPE_FLOW_CFG_IP6_6RD_MASK);
++ 
+++		/* It stays off with an unknown table. Then all goes to the CPU. */
+++		if (airoha_is(eth, en7523) && airoha_ppe_en7523_setup(ppe))
+++			return;
+++
++ 		/* Enable PPE */
++ 		airoha_fe_set(eth, REG_PPE_GLO_CFG(i), PPE_GLO_CFG_EN_MASK);
++ 	}
++@@ -906,6 +914,10 @@ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 sw_idx)
++ 
++ 	lockdep_assert_held(&ppe_lock);
++ 
+++	/* EN7523: hardware NAT has not been switched on yet */
+++	if (!ppe->foe)
+++		return NULL;
+++
++ 	if (sw_idx < sram_num_entries) {
++ 		u32 hw_idx = airoha_ppe_sw_to_hw_idx(ppe, sw_idx);
++ 		u32 *hwe = ppe->foe + sw_idx * sizeof(struct airoha_foe_entry);
++@@ -2023,6 +2035,33 @@ static int airoha_ppe_wait_for_npu_init(struct airoha_eth *eth)
++ 	return err;
++ }
++ 
+++/* The PPE numbers the entries in the RAM from 0x4000 on. The one of the AN7552
+++ * put entry n at n * 80 bytes from the start, far behind a table of our size.
+++ * In case this one does so too, there is room for it, and a pattern shows it.
+++ */
+++static int airoha_ppe_en7523_alloc_table(struct airoha_ppe *ppe)
+++{
+++	u32 table = airoha_ppe_get_total_num_entries(ppe) * PPE_ENTRY_SIZE;
+++	struct airoha_eth *eth = ppe->eth;
+++	void *foe;
+++
+++	if (ppe->foe)
+++		return 0;
+++
+++	ppe->foe_size = (0x4000 + eth->soc->ppe_dram_entries) * PPE_ENTRY_SIZE;
+++	foe = dmam_alloc_coherent(eth->dev, ppe->foe_size, &ppe->foe_dma,
+++				  GFP_KERNEL);
+++	if (!foe) {
+++		dev_err(eth->dev, "No memory for the PPE table (%u bytes)\n", ppe->foe_size);
+++		return -ENOMEM;
+++	}
+++
+++	memset(foe + table, EN7523_PPE_GUARD, ppe->foe_size - table);
+++	ppe->foe = foe;
+++
+++	return 0;
+++}
+++
++ static int airoha_ppe_offload_setup(struct airoha_eth *eth)
++ {
++ 	struct airoha_ppe *ppe = eth->ppe;
++@@ -2030,8 +2069,20 @@ static int airoha_ppe_offload_setup(struct airoha_eth *eth)
++ 	struct airoha_npu *npu;
++ 
++ 	if (airoha_is(eth, en7523)) {
+++		err = airoha_ppe_en7523_alloc_table(ppe);
+++		if (err)
+++			return err;
+++
++ 		airoha_ppe_hw_init(ppe);
++-		ppe->no_npu_ready = true;
+++		if (!airoha_ppe_is_enabled(eth, 0)) {
+++			dev_err(eth->dev, "PPE stays off, clearing its table failed\n");
+++			return -EIO;
+++		}
+++
+++		dev_info(eth->dev, "PPE set up, TB_CFG %08x GLO_CFG %08x\n",
+++			 airoha_fe_rr(eth, REG_PPE_TB_CFG(0)),
+++			 airoha_fe_rr(eth, REG_PPE_GLO_CFG(0)));
+++		WRITE_ONCE(ppe->no_npu_ready, true);
++ 		return 0;
++ 	}
++ 
++@@ -2224,12 +2275,15 @@ int airoha_ppe_init(struct airoha_eth *eth)
++ 	eth->ppe = ppe;
++ 
++ 	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
++-	foe_size = ppe_num_entries * sizeof(struct airoha_foe_entry);
++-	ppe->foe = dmam_alloc_coherent(eth->dev, foe_size, &ppe->foe_dma,
++-				       GFP_KERNEL);
++-	if (!ppe->foe) {
++-		dev_err(eth->dev, "Failed to allocate DMA coherent memory for FOE entries (%d bytes)\n", foe_size);
++-		return -ENOMEM;
+++	/* The EN7523 gets its table when hardware NAT is first switched on */
+++	if (!airoha_is(eth, en7523)) {
+++		foe_size = ppe_num_entries * sizeof(struct airoha_foe_entry);
+++		ppe->foe = dmam_alloc_coherent(eth->dev, foe_size, &ppe->foe_dma,
+++					       GFP_KERNEL);
+++		if (!ppe->foe) {
+++			dev_err(eth->dev, "Failed to allocate DMA coherent memory for FOE entries (%d bytes)\n", foe_size);
+++			return -ENOMEM;
+++		}
++ 	}
++ 
++ 	ppe->foe_flow = devm_kzalloc(eth->dev,
++@@ -2260,7 +2314,7 @@ int airoha_ppe_init(struct airoha_eth *eth)
++ 	}
++ 
++ 	/* Only flow offload needs the table. Ethernet works without it. */
++-	err = airoha_ppe_flush_sram_entries(ppe);
+++	err = ppe->foe ? airoha_ppe_flush_sram_entries(ppe) : 0;
++ 	if (err)
++ 		dev_warn(eth->dev, "Failed to flush SRAM entries during init (err: %d)\n", err);
++ 
++--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++@@ -341,6 +341,33 @@ static int airoha_ppe_debugfs_foe_bind_show(struct seq_file *m, void *private)
++ }
++ DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_foe_bind);
++ 
+++/* Has the PPE written behind its table? The offsets count from the first entry */
+++static int airoha_ppe_debugfs_guard_show(struct seq_file *m, void *private)
+++{
+++	struct airoha_ppe *ppe = m->private;
+++	u32 start = airoha_ppe_get_total_num_entries(ppe) * PPE_ENTRY_SIZE;
+++	u32 last = ppe->foe_size - 1;
+++	u8 *foe = ppe->foe, *first;
+++
+++	if (!foe) {
+++		seq_puts(m, "no table yet\n");
+++		return 0;
+++	}
+++
+++	first = memchr_inv(foe + start, EN7523_PPE_GUARD, last + 1 - start);
+++	if (!first) {
+++		seq_printf(m, "intact from 0x%x to 0x%x\n", start, last);
+++		return 0;
+++	}
+++
+++	while (foe[last] == EN7523_PPE_GUARD)
+++		last--;
+++	seq_printf(m, "CHANGED from 0x%x to 0x%x\n", (u32)(first - foe), last);
+++
+++	return 0;
+++}
+++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_debugfs_guard);
+++
++ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
++ {
++ 	ppe->debugfs_dir = debugfs_create_dir("ppe", NULL);
++@@ -350,6 +377,12 @@ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
++ 			    &airoha_ppe_debugfs_foe_json_fops);
++ 	debugfs_create_file("bind", 0444, ppe->debugfs_dir, ppe,
++ 			    &airoha_ppe_debugfs_foe_bind_fops);
+++	if (airoha_is(ppe->eth, en7523)) {
+++		debugfs_create_file("guard", 0444, ppe->debugfs_dir, ppe,
+++				    &airoha_ppe_debugfs_guard_fops);
+++		debugfs_create_atomic_t("keepalive_drops", 0444,
+++					ppe->debugfs_dir, &ppe->keepalive_drops);
+++	}
++ 
++ 	return 0;
++ }
++\ No newline at end of file
++--- a/drivers/net/ethernet/airoha/airoha_regs.h
+++++ b/drivers/net/ethernet/airoha/airoha_regs.h
++@@ -324,7 +324,10 @@
++ #define PPE_IP_PROTO_CHK_IPV4_MASK		GENMASK(31, 16)
++ #define PPE_IP_PROTO_CHK_IPV6_MASK		GENMASK(15, 0)
++ 
+++#define REG_PPE_IP_PROT(_m, _n)			(((_m) ? PPE2_BASE : PPE1_BASE) + 0x20c + ((_n) << 2))
+++
++ #define REG_PPE_TB_CFG(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x21c)
+++#define PPE_TB_CFG_FIN_FAST_RP_MASK		BIT(27)
++ #define PPE_SRAM_TB_NUM_ENTRY_MASK		GENMASK(26, 24)
++ #define PPE_TB_CFG_KEEPALIVE_MASK		GENMASK(13, 12)
++ #define PPE_TB_CFG_AGE_TCP_FIN_MASK		BIT(11)
++@@ -351,6 +354,8 @@
++ #define PPE_BIND_LIMIT1_NON_L4_MASK		GENMASK(23, 16)
++ #define PPE_BIND_LIMIT1_FULL_MASK		GENMASK(13, 0)
++ 
+++#define REG_PPE_KEEPALIVE(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x234)
+++
++ #define REG_PPE_BND_AGE0(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x23c)
++ #define PPE_BIND_AGE0_DELTA_NON_L4		GENMASK(30, 16)
++ #define PPE_BIND_AGE0_DELTA_UDP			GENMASK(14, 0)
++@@ -386,6 +391,10 @@
++ #define EN7523_PPE_SRAM_TABLE_EN_MASK		BIT(31)
++ #define EN7581_PPE_SRAM_TABLE_EN_MASK		BIT(0)
++ 
+++#define REG_PPE_L2B(_n)				(((_n) ? PPE2_BASE : PPE1_BASE) + 0x288)
+++#define REG_PPE_L2B_ETYPE_EN(_n)		(((_n) ? PPE2_BASE : PPE1_BASE) + 0x28c)
+++#define REG_PPE_L2B_ETYPE(_m, _n)		(((_m) ? PPE2_BASE : PPE1_BASE) + 0x2d0 + ((_n) << 2))
+++
++ #define REG_PPE_MTU_BASE(_n)			(((_n) ? PPE2_BASE : PPE1_BASE) + 0x304)
++ #define REG_PPE_MTU(_m, _n)			(REG_PPE_MTU_BASE(_m) + (((_n) / 2) << 2))
++ #define FP_EGRESS_MTU_MASK(_n)			GENMASK(13 + (((_n) % 2) << 4), ((_n) % 2) << 4)
+diff --git a/target/linux/airoha/patches-6.18/939-03-net-airoha-en7523-source-address-of-IPv6-entries.patch b/target/linux/airoha/patches-6.18/939-03-net-airoha-en7523-source-address-of-IPv6-entries.patch
+new file mode 100644
+index 0000000000..26f35aa5ae
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/939-03-net-airoha-en7523-source-address-of-IPv6-entries.patch
+@@ -0,0 +1,53 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Navid Ghahremani <ghahramani.navid@gmail.com>
++Date: Mon, 14 Dec 2026 06:42:28 +0000
++Subject: [PATCH] net: airoha: en7523: source address of IPv6 entries
++
++The EN7523 has no table of source addresses. An IPv6 entry ends with the full
++source MAC address and the PPPoE session, as an IPv4 entry does. With the
++index in it the PPE sent IPv6 packets from 00:01:00:00:00:00 and downloads
++stopped after a few KB.
++
++Link: https://github.com/Sirherobrine23/airoha_kernel/commit/b04cf6cb8eac955241476c10d55204afa3814162
++Link: https://github.com/Sirherobrine23/airoha_kernel/issues/9
++Signed-off-by: Navid Ghahremani <ghahramani.navid@gmail.com>
++[the three words in front are in the struct already, so only the last word is
++new; without the debugfs part and the L2 flows]
++---
++ drivers/net/ethernet/airoha/airoha_eth.h | 8 +++++++-
++ drivers/net/ethernet/airoha/airoha_ppe.c | 7 +++++++
++ 2 files changed, 14 insertions(+), 1 deletion(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -488,7 +488,13 @@ struct airoha_foe_ipv6 {
++ 
++ 	struct airoha_foe_mac_info_common l2;
++ 
++-	u32 meter;
+++	union {
+++		u32 meter;
+++		struct { /* EN7523, as for IPv4 */
+++			u16 pppoe_id;
+++			u16 src_mac_lo;
+++		};
+++	};
++ };
++ 
++ struct airoha_foe_entry {
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -626,6 +626,13 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
++ 
++ 		mac_info = (struct airoha_foe_mac_info *)l2;
++ 		mac_info->pppoe_id = data->pppoe.sid;
+++	} else if (airoha_is(eth, en7523)) {
+++		/* The EN7523 has no table of source addresses for IPv6. It
+++		 * would send the index as the address.
+++		 */
+++		l2->src_mac_hi = get_unaligned_be32(data->eth.h_source);
+++		hwe->ipv6.src_mac_lo = get_unaligned_be16(data->eth.h_source + 4);
+++		hwe->ipv6.pppoe_id = data->pppoe.sid;
++ 	} else {
++ 		l2->src_mac_hi = FIELD_PREP(AIROHA_FOE_MAC_SMAC_ID, smac_id) |
++ 				 FIELD_PREP(AIROHA_FOE_MAC_PPPOE_ID,
+diff --git a/target/linux/airoha/patches-6.18/939-04-net-airoha-en7523-stop-the-PPE-before-its-table-is-freed.patch b/target/linux/airoha/patches-6.18/939-04-net-airoha-en7523-stop-the-PPE-before-its-table-is-freed.patch
+new file mode 100644
+index 0000000000..72eed357d3
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/939-04-net-airoha-en7523-stop-the-PPE-before-its-table-is-freed.patch
+@@ -0,0 +1,28 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Ifran Ali <khanu.i.i.k.2000@gmail.com>
++Date: Fri, 27 Nov 2026 03:35:22 +0530
++Subject: [PATCH] net: airoha: en7523: stop the PPE before its table is freed
++
++The PPE went on writing to the table in the RAM after the driver had given the
++memory back.
++
++Link: https://github.com/Sirherobrine23/airoha_kernel/commit/0324cef21c0ba4ad1343b5a5edfe38f76af15fcc
++Signed-off-by: Ifran Ali <khanu.i.i.k.2000@gmail.com>
++[only for the EN7523]
++---
++ drivers/net/ethernet/airoha/airoha_ppe.c | 4 ++++
++ 1 file changed, 4 insertions(+)
++
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -2360,6 +2360,10 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
++ 
++ 	mutex_lock(&flow_offload_mutex);
++ 
+++	/* The PPE writes to the table, which is freed after this */
+++	if (airoha_is(eth, en7523))
+++		airoha_fe_clear(eth, REG_PPE_GLO_CFG(0), PPE_GLO_CFG_EN_MASK);
+++
++ 	npu = rcu_replace_pointer(eth->npu, NULL,
++ 				  lockdep_is_held(&flow_offload_mutex));
++ 	if (npu) {
+diff --git a/target/linux/airoha/patches-6.18/939-05-net-airoha-en7523-switch-for-the-hardware-NAT.patch b/target/linux/airoha/patches-6.18/939-05-net-airoha-en7523-switch-for-the-hardware-NAT.patch
+new file mode 100644
+index 0000000000..2d224c3df4
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/939-05-net-airoha-en7523-switch-for-the-hardware-NAT.patch
+@@ -0,0 +1,152 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 01:10:00 +0530
++Subject: [PATCH] net: airoha: en7523: switch for the hardware NAT
++
++It is off until somebody writes Y to /sys/module/airoha_eth/parameters/ppe (or
++boots with airoha_eth.ppe=1), because much of it has not been tried yet and
++the usage figures suffer. While it is off the PPE is not even set up. Switched
++off later, it takes no new flows, and those it has go back to software within
++a few seconds, so that SQM can shape them. If the PPE cannot be set up, the
++parameter goes back to N.
++
++The EN7523 has no counter per connection: of the groups of counters that the
++stock fe_core.ko reads at 0x2000 + 16 * group only group 0 exists. So conntrack
++gets the time of the last packet of a flow in hardware but no packets and
++bytes, and usage figures per device miss what the hardware forwards.
++
++A flow whose entry the PPE has dropped now gets a new one with its next
++packet, and does not report a made-up time of its last packet until then. And
++a flow to WiFi, which the PPE cannot send to, is no error for the log.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ drivers/net/ethernet/airoha/airoha_ppe.c | 56 +++++++++++++++++++++++++++++--
++ 1 file changed, 53 insertions(+), 3 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -24,6 +24,10 @@
++ DEFINE_MUTEX(flow_offload_mutex);
++ static DEFINE_SPINLOCK(ppe_lock);
++ 
+++static bool airoha_ppe_wanted;
+++module_param_named(ppe, airoha_ppe_wanted, bool, 0644);
+++MODULE_PARM_DESC(ppe, "EN7523: hardware NAT, off by default");
+++
++ static const struct rhashtable_params airoha_flow_table_params = {
++ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
++ 	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
++@@ -548,7 +552,8 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
++ 			u8 pse_port, channel, priority;
++ 
++ 			if (!airoha_is_valid_gdm_dev(eth, dev)) {
++-				dev_err(eth->dev, "Invalid GDM device during FOE prepare\n");
+++				/* WiFi, for one. The flow stays in software. */
+++				dev_dbg(eth->dev, "Invalid GDM device during FOE prepare\n");
++ 				return -EINVAL;
++ 			}
++ 
++@@ -1474,6 +1479,17 @@ airoha_ppe_find_pending_flow_by_skb(struct airoha_ppe *ppe, struct sk_buff *skb)
++ 	return NULL;
++ }
++ 
+++/* The PPE has dropped the entry of this flow, let the next packet bind it again */
+++static void airoha_ppe_foe_requeue_flow(struct airoha_ppe *ppe,
+++					struct airoha_flow_table_entry *e)
+++{
+++	lockdep_assert_held(&ppe_lock);
+++
+++	hlist_del_init(&e->list);
+++	hlist_add_head(&e->list, &ppe->pending_flows);
+++	e->hash = 0xffff;
+++}
+++
++ /* The EN7523 picks the entry of a flow in a way the driver does not know, so
++  * the waiting flows are compared with the packet that came for the entry. It
++  * is empty, or the PPE has begun to count the packets of this flow in it.
++@@ -1483,9 +1499,13 @@ static void airoha_ppe_en7523_insert_entry(struct airoha_ppe *ppe,
++ 					   u32 sw_idx, bool rx_wlan)
++ {
++ 	struct airoha_flow_table_entry *e;
+++	struct hlist_node *n;
++ 
++ 	lockdep_assert_held(&ppe_lock);
++ 
+++	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[sw_idx], list)
+++		airoha_ppe_foe_requeue_flow(ppe, e);
+++
++ 	e = airoha_ppe_find_pending_flow_by_skb(ppe, skb);
++ 	if (!e || airoha_ppe_foe_commit_entry(ppe, &e->data, sw_idx, rx_wlan))
++ 		return;
++@@ -1676,6 +1696,12 @@ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
++ 		goto unlock;
++ 
++ 	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
+++	if (airoha_is(ppe->eth, en7523) &&
+++	    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe.ib1) != AIROHA_FOE_STATE_BIND) {
+++		airoha_ppe_foe_requeue_flow(ppe, e);
+++		goto unlock;
+++	}
+++
++ 	if (!airoha_ppe_foe_compare_entry(e, &hwe)) {
++ 		e->hash = 0xffff;
++ 		goto unlock;
++@@ -1812,7 +1838,7 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
++ 	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
++ 					   &data, l4proto, dsfield);
++ 	if (err) {
++-		dev_err(eth->dev, "Failed to prepare FOE entry (err: %d)\n", err);
+++		dev_dbg(eth->dev, "Failed to prepare FOE entry (err: %d)\n", err);
++ 		return err;
++ 	}
++ 
++@@ -1944,6 +1970,10 @@ static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
++ 		return -ENOENT;
++ 
++ 	idle = airoha_ppe_entry_idle_time(eth->ppe, e);
+++	/* Without an entry the time is made up, and may end the flow early */
+++	if (airoha_is(eth, en7523) && e->hash == 0xffff)
+++		return 0;
+++
++ 	f->stats.lastused = jiffies - idle * HZ;
++ 
++ 	if (e->hash != 0xffff) {
++@@ -2135,6 +2165,21 @@ static int airoha_ppe_offload_setup(struct airoha_eth *eth)
++ 	return err;
++ }
++ 
+++/* While it is switched off, a flow that the kernel asks about leaves the
+++ * hardware and goes on in software. The kernel asks within seconds when it sees
+++ * no packets of a flow, and offers a flow that it does see again every second.
+++ * So all flows are out soon, and come back after it is switched on again.
+++ */
+++static int airoha_ppe_switched_off_cmd(struct airoha_eth *eth,
+++				       struct flow_cls_offload *f)
+++{
+++	if (f->command == FLOW_CLS_STATS)
+++		airoha_ppe_flow_offload_stats(eth, f);
+++	airoha_ppe_flow_offload_destroy(eth, f);
+++
+++	return -EOPNOTSUPP;
+++}
+++
++ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
++ {
++ 	struct airoha_ppe *ppe = dev->priv;
++@@ -2150,9 +2195,14 @@ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
++ 
++ 	mutex_lock(&flow_offload_mutex);
++ 
++-	if (!eth->npu && !ppe->no_npu_ready) {
+++	if (airoha_is(eth, en7523) && !READ_ONCE(airoha_ppe_wanted)) {
+++		err = airoha_ppe_switched_off_cmd(eth, type_data);
+++	} else if (!eth->npu && !ppe->no_npu_ready) {
++ 		dev_info(eth->dev, "NPU not attached, setting up offload\n");
++ 		err = airoha_ppe_offload_setup(eth);
+++		/* One try is enough, or each flow would try again every second */
+++		if (err && airoha_is(eth, en7523))
+++			WRITE_ONCE(airoha_ppe_wanted, false);
++ 	}
++ 	if (!err)
++ 		err = airoha_ppe_flow_offload_cmd(eth, type_data);
+diff --git a/target/linux/airoha/patches-6.18/939-06-net-airoha-support-RX-interrupt-coalescing.patch b/target/linux/airoha/patches-6.18/939-06-net-airoha-support-RX-interrupt-coalescing.patch
+new file mode 100644
+index 0000000000..dbc162a34d
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/939-06-net-airoha-support-RX-interrupt-coalescing.patch
+@@ -0,0 +1,167 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Benjamin Larsson <banan@ludd.ltu.se>
++Date: Mon, 14 Dec 2026 10:21:33 +0100
++Subject: [PATCH] net: airoha: support RX interrupt coalescing
++
++The QDMA can raise the RX interrupt after a number of frames or a time, in
++steps of 20 us. Set it with ethtool -C rx-usecs / rx-frames. The setting
++belongs to the QDMA, so it applies to every netdev on it. rx-frames needs
++rx-usecs, so that a quiet ring cannot hold its frames for ever. It stays off
++by default, as before.
++
++Tested on a Genexis E650 (EN7523) forwarding at ~900 Mbit/s with
++rx-usecs 80 and rx-frames 32: LAN RX interrupts went from ~12.5k/s
++to 5-6k/s, with no change in throughput.
++
++Link: https://github.com/Sirherobrine23/airoha_kernel/commit/f6b22a0aeace70c5c44edc6d6b6d857038ddc917
++Signed-off-by: Benjamin Larsson <banan@ludd.ltu.se>
++[without the SoCs that are not in this driver]
++---
++ drivers/net/ethernet/airoha/airoha_eth.c  | 90 +++++++++++++++++++++++++++---
++ drivers/net/ethernet/airoha/airoha_eth.h  |  7 +++
++ drivers/net/ethernet/airoha/airoha_regs.h |  4 ++
++ 3 files changed, 93 insertions(+), 8 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.c
+++++ b/drivers/net/ethernet/airoha/airoha_eth.c
++@@ -1806,6 +1806,22 @@ static void airoha_qdma_init_qos_stats(struct airoha_qdma *qdma)
++ 	}
++ }
++ 
+++/* Program the RX delay interrupt of every active ring of the QDMA. */
+++static void airoha_qdma_set_rx_coalesce(struct airoha_qdma *qdma)
+++{
+++	u32 val = FIELD_PREP(RX_DELAY_INT_PINT_MASK, qdma->rx_coal_frames) |
+++		  FIELD_PREP(RX_DELAY_INT_PTIME_MASK, qdma->rx_coal_ticks);
+++	int i;
+++
+++	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
+++		if (!qdma->q_rx[i].ndesc)
+++			continue;
+++
+++		airoha_qdma_rmw(qdma, REG_RX_DELAY_INT_IDX(i),
+++				RX_DELAY_INT_MASK, val);
+++	}
+++}
+++
++ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
++ {
++ 	int i;
++@@ -1875,14 +1891,8 @@ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
++ 
++ 	airoha_qdma_init_qos(qdma);
++ 
++-	/* disable qdma rx delay interrupt */
++-	for (i = 0; i < qdma->eth->soc->rx_ring; i++) {
++-		if (!qdma->q_rx[i].ndesc)
++-			continue;
++-
++-		airoha_qdma_clear(qdma, REG_RX_DELAY_INT_IDX(i),
++-				  RX_DELAY_INT_MASK);
++-	}
+++	/* RX interrupt coalescing through the QDMA delay interrupt */
+++	airoha_qdma_set_rx_coalesce(qdma);
++ 
++ 	/* EN7523: block on congestion; dropping costs TCP retransmits. */
++ 	if (airoha_is(qdma->eth, en7523))
++@@ -3976,7 +3986,71 @@ static const struct net_device_ops airoha_netdev_ops = {
++ 	.ndo_setup_tc		= airoha_dev_tc_setup,
++ };
++ 
+++static int airoha_ethtool_get_coalesce(struct net_device *netdev,
+++				       struct ethtool_coalesce *ec,
+++				       struct kernel_ethtool_coalesce *kec,
+++				       struct netlink_ext_ack *extack)
+++{
+++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+++	struct airoha_qdma *qdma;
+++
+++	rcu_read_lock();
+++	qdma = rcu_dereference(dev->qdma);
+++	if (qdma) {
+++		ec->rx_coalesce_usecs = qdma->rx_coal_ticks *
+++					RX_DELAY_INT_TICK_US;
+++		ec->rx_max_coalesced_frames = qdma->rx_coal_frames;
+++	}
+++	rcu_read_unlock();
+++
+++	return 0;
+++}
+++
+++static int airoha_ethtool_set_coalesce(struct net_device *netdev,
+++				       struct ethtool_coalesce *ec,
+++				       struct kernel_ethtool_coalesce *kec,
+++				       struct netlink_ext_ack *extack)
+++{
+++	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+++	u32 max_usecs = FIELD_MAX(RX_DELAY_INT_PTIME_MASK) *
+++			RX_DELAY_INT_TICK_US;
+++	struct airoha_qdma *qdma;
+++
+++	if (ec->rx_coalesce_usecs > max_usecs) {
+++		NL_SET_ERR_MSG_FMT_MOD(extack, "rx-usecs is at most %u",
+++				       max_usecs);
+++		return -EINVAL;
+++	}
+++	if (ec->rx_max_coalesced_frames > FIELD_MAX(RX_DELAY_INT_PINT_MASK)) {
+++		NL_SET_ERR_MSG_FMT_MOD(extack, "rx-frames is at most %lu",
+++				       FIELD_MAX(RX_DELAY_INT_PINT_MASK));
+++		return -EINVAL;
+++	}
+++	/* A frame limit alone could hold a quiet ring's frames forever. */
+++	if (ec->rx_max_coalesced_frames && !ec->rx_coalesce_usecs) {
+++		NL_SET_ERR_MSG_MOD(extack, "rx-frames needs rx-usecs as well");
+++		return -EINVAL;
+++	}
+++
+++	rcu_read_lock();
+++	qdma = rcu_dereference(dev->qdma);
+++	if (qdma) {
+++		/* The setting is per QDMA, so it applies to every netdev on it. */
+++		qdma->rx_coal_frames = ec->rx_max_coalesced_frames;
+++		qdma->rx_coal_ticks = DIV_ROUND_UP(ec->rx_coalesce_usecs,
+++						   RX_DELAY_INT_TICK_US);
+++		airoha_qdma_set_rx_coalesce(qdma);
+++	}
+++	rcu_read_unlock();
+++
+++	return qdma ? 0 : -ENODEV;
+++}
+++
++ static const struct ethtool_ops airoha_ethtool_ops = {
+++	.supported_coalesce_params = ETHTOOL_COALESCE_RX_USECS |
+++				     ETHTOOL_COALESCE_RX_MAX_FRAMES,
+++	.get_coalesce		= airoha_ethtool_get_coalesce,
+++	.set_coalesce		= airoha_ethtool_set_coalesce,
++ 	.get_drvinfo		= airoha_ethtool_get_drvinfo,
++ 	.get_eth_mac_stats      = airoha_ethtool_get_mac_stats,
++ 	.get_rmon_stats		= airoha_ethtool_get_rmon_stats,
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -623,6 +623,13 @@ struct airoha_qdma {
++ 	struct airoha_queue *q_rx;
++ 
++ 	DECLARE_BITMAP(qos_channel_map, AIROHA_NUM_QOS_CHANNELS);
+++
+++	/* RX interrupt coalescing (delay interrupt), shared by every netdev
+++	 * on this QDMA: at most rx_coal_frames frames or rx_coal_ticks * 20 us.
+++	 * Off (0) until set with ethtool -C.
+++	 */
+++	u8 rx_coal_frames;
+++	u8 rx_coal_ticks;
++ };
++ 
++ enum airoha_dev_flags {
++--- a/drivers/net/ethernet/airoha/airoha_regs.h
+++++ b/drivers/net/ethernet/airoha/airoha_regs.h
++@@ -840,6 +840,10 @@
++ 	(((_n) < 16) ? 0x0214 + ((_n) << 5) : 0x0e14 + (((_n) - 16) << 5))
++ 
++ #define RX_DELAY_INT_MASK		GENMASK(15, 0)
+++/* Raise RX_DONE after PINT frames or PTIME ticks of 20 us; 0 disables each. */
+++#define RX_DELAY_INT_PINT_MASK		GENMASK(15, 8)
+++#define RX_DELAY_INT_PTIME_MASK		GENMASK(7, 0)
+++#define RX_DELAY_INT_TICK_US		20
++ 
++ #define RX_RING_DMA_IDX_MASK		GENMASK(15, 0)
++ 

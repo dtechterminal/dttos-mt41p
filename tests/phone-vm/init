@@ -1,0 +1,170 @@
+#!/bin/sh
+# For tests/phone-vm.sh: /init of the emulated router. Every line that starts
+# with "= " is read by vm.py.
+export PATH=/t:/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t tmpfs -o size=8m tmpfs /tmp
+mknod /dev/kmsg c 1 11
+mknod /dev/null c 1 3
+echo 1 > /proc/sys/kernel/printk
+mkdir -p /tmp/sysinfo
+echo gxgroup,mt41p > /tmp/sysinfo/board_name
+: > /tmp/boot-guard.keep
+kmodloader /etc/modules-boot.d/
+kmodloader /etc/modules.d/
+cp -r /t/phone /tmp/phone-test
+OUT="--fibre-and-phone-unplugged"
+HV="--fibre-and-phone-unplugged --high-voltage"
+IN="--fibre-unplugged-phone-plugged-in --high-voltage"
+CHIP=/sys/module/en75xx_isi_spi/parameters
+
+# procd does that on the router
+(while :; do
+	n=$(cat /sys/class/*/en75xx-fxs0/dev 2>/dev/null | head -n 1)
+	if [ -n "$n" ]; then [ -e /dev/en75xx-fxs0 ] || mknod /dev/en75xx-fxs0 c "${n%:*}" "${n#*:}"; else rm -f /dev/en75xx-fxs0; fi
+	busybox sleep 0.2 2>/dev/null || busybox sleep 1
+done) &
+
+case_() { echo; echo "= CASE $1"; busybox sleep 1; }
+again() { echo; echo "= AGAIN"; busybox sleep 1; }
+# go <exit status> <modules of ours that stay> <arguments>
+go() {
+	want="$1 $2"; shift 2
+	dmesg -c >> /tmp/kernel.log
+	sh /tmp/phone-test/phone.sh "$@"
+	rc=$?
+	got="$rc $(grep -cE '^(en75xx_|drv_tapi_dxs |mt41p_phone )' /proc/modules)"
+	echo
+	[ "$got" = "$want" ] && echo "= OK $*" || echo "= FAIL $*: exit and modules left are $got, wanted $want"
+	dmesg > /tmp/last.log
+}
+said() { grep -q "$1" /tmp/phone.log && echo "= OK it says so" || echo "= FAIL it never said: $1"; }
+# a chip that did not take the order to switch the line off
+warned() {
+	said "THERE MAY BE VOLTAGE ON THE PHONE SOCKET, pull the power plug"
+	grep -E "line is off|passed" /tmp/phone.log && echo "= FAIL it says that all is well" || echo "= OK it does not say that the line is off"
+	grep -q "DXS line: THERE MAY BE VOLTAGE ON IT" /tmp/last.log && echo "= OK the driver says so" || echo "= FAIL the driver does not say so"
+}
+power_cut() { rm -f /tmp/phone/voltage; dmesg -c >> /tmp/kernel.log; }
+# when <what phone.sh says> <commands>: these happen then
+when() {
+	rm -f /tmp/phone.log
+	(until grep -q "$1" /tmp/phone.log 2>/dev/null; do busybox sleep 1; done
+	eval "$2") &
+}
+# what the chip was told, for vm.py
+told() { sed -n "s/^.*test-chip: /= CHIP $1 /p" /tmp/last.log; }
+
+case_ "the image as it is"
+grep -qE '^(en75xx|drv_tapi|mt41p)' /proc/modules && echo "= FAIL phone modules are loaded" || echo "= OK no phone module is loaded"
+case_ "every step"
+go 0 0 check
+go 1 0 firmware $OUT
+go 0 0 identity $OUT; told identity
+[ -z "$(cat /sys/module/firmware_class/parameters/path)" ] && echo "= OK the kernel's firmware path is empty again" || echo "= FAIL the kernel's firmware path stays"
+go 0 0 firmware $OUT; told firmware
+go 0 0 start $OUT; told start
+go 2 0 calibrate $OUT
+go 0 0 calibrate $HV; told calibrate
+go 0 0 feed $HV; told feed
+said "all modules are out, the chip has confirmed that the line is off"
+rm -f /tmp/phone.log
+go 1 0 sound $HV			# nobody moves the samples here
+said "no sound comes back"
+when "LIFT THE HANDSET" "busybox sleep 5; echo 1 > $CHIP/chip_hook; busybox sleep 8; echo 0 > $CHIP/chip_hook"
+go 0 0 hook $IN; told hook
+go 0 0 ring $IN; told ring
+echo; echo "= REGISTERS"
+case_ "the handset is not lifted"
+go 1 0 hook $IN
+case_ "lifted while it rings"
+when "THE PHONE RINGS" "busybox sleep 4; echo 1 > $CHIP/chip_hook"
+go 0 0 ring $IN; told lifted
+for c in "the pin goes low" "the pin group pcm2 goes on" "the pin group pcm_spi goes on" "the pin group pon goes on" "the PWM takes the pin"; do
+	case_ "$c"
+	go 3 7 feed $HV
+	again
+	go 0 0 stop; told "stopped"
+done
+case_ "the WiFi button is pressed"
+go 1 0 feed $HV
+said "the WiFi button"
+again
+case_ "the line gets too hot"
+when "VOLTAGE IS ON" "busybox sleep 3; echo 0 > $CHIP/chip_event"
+go 1 0 feed $HV
+said "the kernel says"
+case_ "another chip"
+echo chip_id=0x0c > /tmp/chip
+go 1 0 identity $OUT
+said "not the PEF31001"
+case_ "no chip"
+echo chip_dead=1 > /tmp/chip
+go 1 0 identity $OUT; told silent
+said "DXS bring-up failed"
+case_ "the wrapper is stuck"
+echo chip_dead=2 > /tmp/chip
+go 1 0 identity $OUT
+rm /tmp/chip
+case_ "the chip dies under voltage"
+when "VOLTAGE IS ON" "busybox sleep 3; echo 1 > $CHIP/chip_dead"
+go 3 0 feed $HV; told dead1; warned
+go 3 0 stop
+go 3 0 check
+go 3 0 identity $OUT
+power_cut
+case_ "the chip dies under voltage, the wire stays low"
+when "VOLTAGE IS ON" "busybox sleep 3; echo 3 > $CHIP/chip_dead"
+go 3 0 feed $HV; told dead3; warned
+power_cut
+case_ "the chip dies under voltage, then it is stopped by hand"
+when "VOLTAGE IS ON" "busybox sleep 3; echo 1 > $CHIP/chip_dead"'; kill -TERM "$(pgrep -f "phone.sh feed" | head -n 1)"'
+go 3 0 feed $HV; told dead15; warned
+power_cut
+case_ "the chip dies under voltage, then it is stopped from a second window"
+when "VOLTAGE IS ON" "busybox sleep 3; echo 1 > $CHIP/chip_dead"'; sh /tmp/phone-test/phone.sh stop > /tmp/window2 2>&1; echo $? > /tmp/rc'
+go 3 0 feed $HV; warned
+busybox sleep 3
+[ "$(cat /tmp/rc)" = 3 ] && grep -q "THERE MAY BE VOLTAGE" /tmp/window2 && echo "= OK stop says so, too" || { echo "= FAIL stop in the second window"; cat /tmp/window2; }
+power_cut
+case_ "the chip dies on the way down"
+echo chip_dies_at=0 > /tmp/chip
+rm -f /tmp/phone.log
+go 3 0 ring $IN; told down; warned
+power_cut
+case_ "the chip answers, but does not switch the line off"
+echo chip_skips=0 > /tmp/chip
+rm -f /tmp/phone.log
+go 3 0 ring $IN; told skips; warned
+power_cut
+for c in dies_at skips; do
+	case_ "the chip never says what became of its calibration ($c)"
+	echo chip_$c=6 > /tmp/chip
+	rm -f /tmp/phone.log
+	go 3 0 calibrate $HV; warned
+	power_cut
+done
+rm /tmp/chip
+case_ "stopped by hand"
+when "VOLTAGE IS ON" 'busybox sleep 3; kill -TERM "$(pgrep -f "phone.sh feed" | head -n 1)"'
+go 1 0 feed $HV; told killed
+case_ "a second window"
+when "VOLTAGE IS ON" 'busybox sleep 3; (sh /tmp/phone-test/phone.sh check; echo $? > /tmp/rc; sh /tmp/phone-test/phone.sh stop; echo $? >> /tmp/rc) > /tmp/window2 2>&1'
+go 1 0 feed $HV
+busybox sleep 3
+[ "$(echo $(cat /tmp/rc))" = "1 0" ] && echo "= OK check refuses, stop waits" || { echo "= FAIL second window"; cat /tmp/window2; }
+case_ "all well again"
+go 0 0 identity $OUT
+go 0 0 feed $HV
+case_ "the kernel's log"
+dmesg -c >> /tmp/kernel.log
+if grep -E 'WARNING|BUG|Oops|Internal error|refcount|OF: ERROR|Unable to handle|stays without|not known|two values' /tmp/kernel.log; then
+	echo "= FAIL the kernel complained"
+else
+	echo "= OK no complaint"
+fi
+echo "= END"
+busybox sleep 1
+poweroff -f

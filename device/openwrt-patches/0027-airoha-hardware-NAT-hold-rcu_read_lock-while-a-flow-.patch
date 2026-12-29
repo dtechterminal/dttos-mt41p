@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 12:00:00 +0530
+Subject: [PATCH] airoha: hardware NAT: hold rcu_read_lock() while a flow is
+ searched
+
+The driver searched its table of connections in three places without the lock
+that the kernel asks for. When the table grows or shrinks at the same moment, the
+search may read memory that has been freed. This is rare and has not been seen.
+It goes for connections by wire as well as for WiFi.
+
+The patch stands alone, and it goes with all others.
+
+Tested on a PC only (tests/hwnat-ppe of dttos-mt41p). Not tried on a router.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ...u_read_lock-while-a-flow-is-searched.patch | 58 +++++++++++++++++++
+ 1 file changed, 58 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/943-net-airoha-hold-rcu_read_lock-while-a-flow-is-searched.patch
+
+diff --git a/target/linux/airoha/patches-6.18/943-net-airoha-hold-rcu_read_lock-while-a-flow-is-searched.patch b/target/linux/airoha/patches-6.18/943-net-airoha-hold-rcu_read_lock-while-a-flow-is-searched.patch
+new file mode 100644
+index 0000000..5244104
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/943-net-airoha-hold-rcu_read_lock-while-a-flow-is-searched.patch
+@@ -0,0 +1,58 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 12:00:00 +0530
++Subject: [PATCH] net: airoha: hold rcu_read_lock() while a flow is searched
++
++When a flow is added, removed or asked for its age, the driver searches its
++table with rhashtable_lookup(), which has to run under rcu_read_lock(). It does
++not. The entries themselves are safe, since all three run under
++flow_offload_mutex. But the table has a work of its own that moves the entries
++to a bigger or smaller list of buckets and frees the old list after a grace
++period of RCU. A search that is still in the old list then reads freed memory.
++
++That needs a search that is held up for a whole grace period, so it is rare, and
++it has not been seen. A kernel with CONFIG_PROVE_RCU warns about these searches
++("suspicious RCU usage").
++
++rhashtable_lookup_fast() is the same search with rcu_read_lock() around it. The
++search for flows on a bridge in the same file uses it already.
++
++Seen and gone with KUnit on a PC (tests/hwnat-ppe of dttos-mt41p, with
++CONFIG_PROVE_LOCKING). Not tried on a router.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ drivers/net/ethernet/airoha/airoha_ppe.c | 12 ++++++------
++ 1 file changed, 6 insertions(+), 6 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -1735,4 +1735,4 @@
++ 
++-	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
++-			      airoha_flow_table_params))
+++	if (rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
+++				   airoha_flow_table_params))
++ 		return -EEXIST;
++@@ -1945,8 +1945,8 @@ static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
++ {
++ 	struct airoha_flow_table_entry *e;
++ 
++-	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
++-			      airoha_flow_table_params);
+++	e = rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
+++				   airoha_flow_table_params);
++ 	if (!e)
++ 		return -ENOENT;
++ 
++@@ -1964,8 +1964,8 @@ static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
++ 	struct airoha_flow_table_entry *e;
++ 	u32 idle;
++ 
++-	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
++-			      airoha_flow_table_params);
+++	e = rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
+++				   airoha_flow_table_params);
++ 	if (!e)
++ 		return -ENOENT;
++ 
+-- 
+2.56.1
+

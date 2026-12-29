@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Mon, 28 Dec 2026 19:00:00 +0530
+Subject: [PATCH] airoha: en7523: turn on the bus timeout
+
+The router stands still without a word when nothing answers an access to the
+peripheral bus. That is the likely cause of the freeze in the first run of the
+fibre test (2026-12-28), and not proven. Stock's kernel has a timeout for it:
+the access ends after 1.07 s, a read gives 0xdeadbeef, and the log says which
+address it was. This switches the same timeout on in the clock driver, which
+has the registers mapped already.
+
+It changes what every driver sees: a dead read now gives 0xdeadbeef instead of
+stopping the router. A driver that writes such a value back does harm, so the
+PON drivers have to be those that do not (parent, g2425g-gpon 0.1-r13).
+
+The second bus of the chip has a timeout of its own (0x1fa000d0 in stock's
+kernel). That one stays as it is.
+
+Not tried on the router.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ target/linux/airoha/dts/en7523.dtsi           |  2 +
+ ...urn-on-the-bus-timeout-of-the-EN7523.patch | 97 +++++++++++++++++++
+ 2 files changed, 99 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/947-clk-en7523-turn-on-the-bus-timeout-of-the-EN7523.patch
+
+diff --git a/target/linux/airoha/dts/en7523.dtsi b/target/linux/airoha/dts/en7523.dtsi
+index e50bd44..1f83b17 100644
+--- a/target/linux/airoha/dts/en7523.dtsi
++++ b/target/linux/airoha/dts/en7523.dtsi
+@@ -90,6 +90,8 @@
+ 		compatible = "airoha,en7523-scu", "syscon";
+ 		reg = <0x1fa20000 0x400>,
+ 		      <0x1fb00000 0x1000>;
++		/* an access to the peripheral bus was not answered */
++		interrupts = <GIC_SPI 47 IRQ_TYPE_LEVEL_HIGH>;
+ 		#clock-cells = <1>;
+ 		#reset-cells = <1>;
+ 	};
+diff --git a/target/linux/airoha/patches-6.18/947-clk-en7523-turn-on-the-bus-timeout-of-the-EN7523.patch b/target/linux/airoha/patches-6.18/947-clk-en7523-turn-on-the-bus-timeout-of-the-EN7523.patch
+new file mode 100644
+index 0000000..218b4c2
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/947-clk-en7523-turn-on-the-bus-timeout-of-the-EN7523.patch
+@@ -0,0 +1,97 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Mon, 28 Dec 2026 19:00:00 +0530
++Subject: [PATCH] clk: en7523: turn on the bus timeout of the EN7523
++
++An access to the peripheral bus that nothing answers never ends, as far as we
++know, and stops the router without a word. With the timeout on, it ends after
++1.07 s, a read gives 0xdeadbeef, and an interrupt tells the address.
++
++Registers, values, their order and the interrupt are those of the GX Group
++MT41P's stock kernel, read from its machine code (set-up at 0xc0117e5c, handler
++at 0xc0117ccc). The number of the interrupt is from its device tree
++(scu@1fb00000). Not run on hardware yet.
++---
++
++--- a/drivers/clk/clk-en7523.c
+++++ b/drivers/clk/clk-en7523.c
++@@ -3,6 +3,7 @@
++ #include <linux/bitfield.h>
++ #include <linux/delay.h>
++ #include <linux/clk-provider.h>
+++#include <linux/interrupt.h>
++ #include <linux/io.h>
++ #include <linux/mfd/syscon.h>
++ #include <linux/of_platform.h>
++@@ -52,6 +53,14 @@
++ #define   REG_RESET_CONTROL_PCIE2	BIT(26)
++ #define REG_HIR				0x064
++ #define   REG_HIR_MASK			GENMASK(31, 16)
+++/* What the EN7523 does with an access to the peripheral bus that is not answered */
+++#define REG_PBUS_ERR_ADDR		0x3c
+++#define   REG_PBUS_ERR_ADDR_MASK	GENMASK(29, 0)
+++#define REG_PBUS_TIMEOUT_STATUS		0x58
+++#define   REG_PBUS_TIMEOUT_PENDING	BIT(0)	/* write 1 to clear */
+++#define REG_PBUS_TIMEOUT		0x60
+++#define   REG_PBUS_TIMEOUT_EN		BIT(30)
+++#define   REG_PBUS_TIMEOUT_1S		0x10000000 /* cycles of the 250 MHz bus clock */
++ /* EN7581 */
++ #define REG_NP_SCU_PCIC			0x88
++ #define REG_NP_SCU_SSR3			0x94
++@@ -1433,6 +1442,47 @@
++ 		clk_data->hws[EN7523_CLK_TRNG] = hw;
++ }
++ 
+++static irqreturn_t en7523_pbus_timeout_irq(int irq, void *np_base)
+++{
+++	u32 status, addr;
+++
+++	status = readl(np_base + REG_PBUS_TIMEOUT_STATUS);
+++	writel(REG_PBUS_TIMEOUT_PENDING, np_base + REG_PBUS_TIMEOUT_STATUS);
+++	addr = readl(np_base + REG_PBUS_ERR_ADDR) & REG_PBUS_ERR_ADDR_MASK;
+++
+++	if (!(status & REG_PBUS_TIMEOUT_PENDING))
+++		return IRQ_NONE;
+++
+++	pr_err_ratelimited("en7523-scu: no answer from the peripheral bus at %#010x\n", addr);
+++
+++	return IRQ_HANDLED;
+++}
+++
+++/*
+++ * An access to the peripheral bus that is never answered can stop the CPU, and
+++ * then the whole SoC, without a word in the log. With the timeout on, it ends
+++ * after 1.07 s, a read gives 0xdeadbeef, and an interrupt tells the address.
+++ * Sequence and values are those of the vendor's kernel; the boot loader leaves
+++ * these registers alone. Nothing here is fatal: the clocks matter more.
+++ */
+++static void en7523_pbus_timeout_init(struct platform_device *pdev,
+++				     void __iomem *np_base)
+++{
+++	int irq, err;
+++
+++	irq = platform_get_irq_optional(pdev, 0);
+++	if (irq < 0)
+++		return;
+++
+++	writel(REG_PBUS_TIMEOUT_1S, np_base + REG_PBUS_TIMEOUT);
+++	writel(REG_PBUS_TIMEOUT_EN | REG_PBUS_TIMEOUT_1S, np_base + REG_PBUS_TIMEOUT);
+++
+++	err = devm_request_irq(&pdev->dev, irq, en7523_pbus_timeout_irq, 0,
+++			       "pbus-timeout", np_base);
+++	if (err)
+++		dev_warn(&pdev->dev, "no interrupt for bus timeouts: %d\n", err);
+++}
+++
++ static int en7523_clk_hw_init(struct platform_device *pdev,
++ 			      struct clk_hw_onecell_data *clk_data)
++ {
++@@ -1446,6 +1496,8 @@
++ 	if (IS_ERR(np_base))
++ 		return PTR_ERR(np_base);
++ 
+++	en7523_pbus_timeout_init(pdev, np_base);
+++
++ 	en7523_register_clocks(&pdev->dev, clk_data, base, np_base);
++ 
++ 	return en7581_reset_register(&pdev->dev, np_base, en7523_rst_map,
+-- 
+2.56.1
+

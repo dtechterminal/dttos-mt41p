@@ -1,0 +1,15 @@
+# router dumps and logins: passwords, serial numbers, keys. Never commit.
+backups/
+images/
+/openwrt/
+/parent/
+/dist*/
+/tmp/
+*.bin
+*.itb
+*.dtb
+*.core
+*.log
+.claude/
+.orca/
+__pycache__/

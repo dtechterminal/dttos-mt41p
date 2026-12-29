@@ -1,0 +1,9 @@
+#!/bin/sh /etc/rc.common
+# Tells the next start that this one did not end in a crash, by a line in the
+# kernel log, which stays in memory over a restart: /sbin/boot-guard
+
+STOP=89
+
+shutdown() {
+	/sbin/boot-guard bye
+}

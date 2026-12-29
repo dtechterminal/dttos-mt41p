@@ -1,0 +1,26 @@
+# Parts of the parent's configs/files that only fit the Nokia G-2425G, one path
+# per line.
+# The one-shot slot-B trial: it reads the Nokia boot-slot record.
+etc/rc.local
+lib/preinit/15_early_ssh
+sbin/g2425g-deadman
+etc/init.d/g2425g-bootcount
+etc/rc.d/S99g2425g-bootcount
+lib/g2425g/bootflag.sh
+usr/share/rpcd/ucode/g2425g-slot.uc
+usr/share/rpcd/acl.d/g2425g-slot.json
+etc/uci-defaults/99-g2425g-slotb-test
+# WiFi calibration: here the device tree reads it from the UBI volume "art"
+lib/g2425g/wifi-cal.sh
+lib/preinit/82_g2425g_wifi_cal
+# Hardware NAT of the EN7528's Ethernet driver. Ours is switched on later in the
+# start, by etc/init.d/mt41p-hwnat. That uses the parent's watchdog.
+etc/init.d/g2425g-ppe-watchdog
+etc/rc.d/S25g2425g-ppe-watchdog
+etc/rc.d/K10g2425g-ppe-watchdog
+etc/modules.d/90-econet-eth
+etc/uci-defaults/96-g2425g-ppe
+lib/preinit/05_wait_lan
+lib/preinit/81_g2425g_ppe_latch
+# Interrupts and packet steering for the EN7528's four threads
+usr/libexec/platform/packet-steering.sh

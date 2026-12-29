@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 00:26:00 +0530
+Subject: [PATCH 9/9] airoha: en7523: Ethernet under load, and without the PPE
+ table
+
+Three fixes from https://github.com/Sirherobrine23/airoha_kernel for other
+routers with this chip: a frame that is reported sent twice ended in a kernel
+BUG, and frames towards the LAN ports were lost at high speed. And a time-out
+of the flow table, which only offload needs, no longer takes Ethernet down.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ...oha-ignore-stale-QDMA-TX-completions.patch | 62 +++++++++++++++
+ ...-airoha-en7523-back-pressure-QDMA-TX.patch | 78 +++++++++++++++++++
+ ...-airoha-en7523-pace-the-frame-engine.patch | 58 ++++++++++++++
+ ...-keep-Ethernet-without-the-PPE-table.patch | 30 +++++++
+ 4 files changed, 228 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/938-01-net-airoha-ignore-stale-QDMA-TX-completions.patch
+ create mode 100644 target/linux/airoha/patches-6.18/938-02-net-airoha-en7523-back-pressure-QDMA-TX.patch
+ create mode 100644 target/linux/airoha/patches-6.18/938-03-net-airoha-en7523-pace-the-frame-engine.patch
+ create mode 100644 target/linux/airoha/patches-6.18/938-04-net-airoha-keep-Ethernet-without-the-PPE-table.patch
+
+diff --git a/target/linux/airoha/patches-6.18/938-01-net-airoha-ignore-stale-QDMA-TX-completions.patch b/target/linux/airoha/patches-6.18/938-01-net-airoha-ignore-stale-QDMA-TX-completions.patch
+new file mode 100644
+index 0000000000..bdf21bef56
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/938-01-net-airoha-ignore-stale-QDMA-TX-completions.patch
+@@ -0,0 +1,62 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
++Date: Mon, 3 Aug 2026 21:25:11 -0300
++Subject: [PATCH] net: airoha: ignore stale QDMA TX completions
++
++A long-running bidirectional GPON traffic test can eventually report the
++same TX descriptor more than once. The completion path currently leaves
++the queue entry skb pointer and descriptor DONE state intact after
++recycling the entry.
++
++If a stale completion arrives while another descriptor is queued, the old
++entry is returned to the free list again and its skb is accounted to BQL a
++second time. This violates the dql_completed() invariant and triggers a
++fatal BUG.
++
++Use the existing zero dma_addr value as the entry ownership marker before
++inspecting descriptor writeback. Consume completions for entries that have
++already been recycled without touching queue depth or BQL. Clear the skb,
++DMA length and descriptor contents before returning a live entry to the
++free list so completion processing is idempotent.
++
++Signed-off-by: OpenAI <noreply@openai.com>
++Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
++[dma_type says whether an entry is in use here, not dma_addr]
++---
++ drivers/net/ethernet/airoha/airoha_eth.c | 10 +++++++++-
++ 1 file changed, 9 insertions(+), 1 deletion(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.c
+++++ b/drivers/net/ethernet/airoha/airoha_eth.c
++@@ -1389,6 +1389,11 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
++ 		if (!q->queued)
++ 			goto unlock;
++ 
+++		/* reported before: the entry is on the free list already */
+++		e = &q->entry[index];
+++		if (e->dma_type == AIROHA_DMA_UNMAPPED)
+++			goto unlock;
+++
++ 		desc = &q->desc[index];
++ 		desc_ctrl = le32_to_cpu(desc->ctrl);
++ 
++@@ -1396,15 +1401,18 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
++ 		    !(desc_ctrl & QDMA_DESC_DROP_MASK))
++ 			goto unlock;
++ 
++-		e = &q->entry[index];
++ 		skb = e->skb;
++ 		e->skb = NULL;
++ 
++ 		airoha_unmap_xmit_buf(eth, e);
++ 		list_add_tail(&e->list, &q->tx_list);
++ 
+++		WRITE_ONCE(desc->ctrl, 0);
+++		WRITE_ONCE(desc->addr, 0);
+++		WRITE_ONCE(desc->data, 0);
++ 		WRITE_ONCE(desc->msg0, 0);
++ 		WRITE_ONCE(desc->msg1, 0);
+++		WRITE_ONCE(desc->msg2, 0);
++ 		q->queued--;
++ 
++ 		if (skb) {
+diff --git a/target/linux/airoha/patches-6.18/938-02-net-airoha-en7523-back-pressure-QDMA-TX.patch b/target/linux/airoha/patches-6.18/938-02-net-airoha-en7523-back-pressure-QDMA-TX.patch
+new file mode 100644
+index 0000000000..519d250b26
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/938-02-net-airoha-en7523-back-pressure-QDMA-TX.patch
+@@ -0,0 +1,78 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Benjamin Larsson <banan@ludd.ltu.se>
++Date: Mon, 14 Dec 2026 10:20:45 +0100
++Subject: [PATCH] net: airoha: en7523: back-pressure QDMA TX instead of
++ dropping
++
++A QDMA TX channel is flow controlled by the PSE output queue that its
++QDMA FC mapping register names. At reset EN7523 maps channel n to
++queue n of the GDM (0x20 + n for GDM1 behind the first QDMA, 0x40 + n
++for GDM2 behind the second), but the driver sends every frame of a
++GDM to its output queue nbq, which is 0. The congested queue then
++never pauses the channel: on a Genexis E650 forwarding to a LAN port,
++which uses channel 3, frames were dropped in the PSE (PSE_DROP_CNT)
++instead.
++
++Point the FC mapping of every channel at output queue 0 of the GDM,
++for both QDMAs.
++
++With back-pressure working, the QDMA congestion control dropped the
++waiting CPU frames instead (TXQ_CNGST_DROP_EN), again without a
++counter. Leave congestion drop off on EN7523, so that the TX ring
++fills and the stack stops the queue.
++
++Signed-off-by: Benjamin Larsson <banan@ludd.ltu.se>
++---
++ drivers/net/ethernet/airoha/airoha_eth.c  | 22 ++++++++++++++++++++--
++ drivers/net/ethernet/airoha/airoha_regs.h |  2 ++
++ 2 files changed, 22 insertions(+), 2 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.c
+++++ b/drivers/net/ethernet/airoha/airoha_eth.c
++@@ -721,6 +721,19 @@ static int airoha_fe_init(struct airoha_eth *eth)
++ 
++ 	airoha_fe_crsn_qsel_init(eth);
++ 
+++	if (airoha_is(eth, en7523)) {
+++		int i;
+++
+++		/* TX uses OQ 0 of GDM1 (LAN) and GDM2 (WAN) for every channel:
+++		 * flow control the QDMA channels on it.
+++		 */
+++		for (i = 0; i < 4; i++) {
+++			airoha_fe_wr(eth, EN7523_QDMA_FC_MAPPING(i), 0x00200020);
+++			airoha_fe_wr(eth, EN7523_QDMA_FC_MAPPING(i) + 0x2000,
+++				     0x00400040);
+++		}
+++	}
+++
++ 	airoha_fe_clear(eth, REG_FE_CPORT_CFG, FE_CPORT_QUEUE_XFC_MASK);
++ 	if (!airoha_is(eth, en7523))
++ 		airoha_fe_set(eth, REG_FE_CPORT_CFG, FE_CPORT_PORT_XFC_MASK);
++@@ -1844,8 +1857,13 @@ static int airoha_qdma_hw_init(struct airoha_qdma *qdma)
++ 				  RX_DELAY_INT_MASK);
++ 	}
++ 
++-	airoha_qdma_set(qdma, REG_TXQ_CNGST_CFG,
++-			TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
+++	/* EN7523: block on congestion; dropping costs TCP retransmits. */
+++	if (airoha_is(qdma->eth, en7523))
+++		airoha_qdma_clear(qdma, REG_TXQ_CNGST_CFG,
+++				  TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
+++	else
+++		airoha_qdma_set(qdma, REG_TXQ_CNGST_CFG,
+++				TXQ_CNGST_DROP_EN | TXQ_CNGST_DEI_DROP_EN);
++ 	airoha_qdma_init_qos_stats(qdma);
++ 
++ 	return 0;
++--- a/drivers/net/ethernet/airoha/airoha_regs.h
+++++ b/drivers/net/ethernet/airoha/airoha_regs.h
++@@ -205,6 +205,8 @@
++ #define REG_GDM_TXCHN_EN(_n)		(GDM_BASE(_n) + 0x24)
++ #define REG_GDM_RXCHN_EN(_n)		(GDM_BASE(_n) + 0x28)
++ 
+++#define EN7523_QDMA_FC_MAPPING(_n)	(0x01b0 + ((_n) << 2))
+++
++ #define REG_FE_CPORT_CFG		(GDM1_BASE + 0x40)
++ #define FE_CPORT_DIS_FE2GSW_CRC		BIT(31)
++ #define FE_CPORT_DIS_GSW2FE_CRC		BIT(30)
+diff --git a/target/linux/airoha/patches-6.18/938-03-net-airoha-en7523-pace-the-frame-engine.patch b/target/linux/airoha/patches-6.18/938-03-net-airoha-en7523-pace-the-frame-engine.patch
+new file mode 100644
+index 0000000000..4a9b49bd7a
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/938-03-net-airoha-en7523-pace-the-frame-engine.patch
+@@ -0,0 +1,58 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Benjamin Larsson <banan@ludd.ltu.se>
++Date: Mon, 14 Dec 2026 10:20:55 +0100
++Subject: [PATCH] net: airoha: en7523: pace the frame engine into the switch
++
++The embedded switch buffers little per port and never sends PAUSE to
++the frame engine (its CPU port TxPause counter stays 0, whatever the
++FE_CPC flow control bits). When the CPU forwards to a LAN port, a NAPI
++batch of TSO frames leaves the frame engine faster than the 1 Gbps
++port drains it, and the switch drops the excess at CPU port ingress
++(RxCtrlDrop): 600-900 frames in 8 s of a single TCP stream at
++~920 Mbit/s.
++
++Shaping each QDMA channel does not help, since TSO segments still
++leave in bursts after the shaper. Enable the shaper of the CPU port
++(FE_CPORT_SHPR_CFG) instead, at 2500 bytes per 20 us tick, which is
++1 Gbps of frame bytes, with a 32 KiB bucket. 2550 bytes already let
++drops through.
++
++The shaper also applies to frames forwarded by the PPE, so all traffic
++from the frame engine to the LAN ports together is capped at 1 Gbps.
++Hardware-offloaded WAN->LAN still runs at line rate (939-940 Mbit/s).
++
++Tested on a Genexis E650 forwarding WAN->LAN with iperf3 (one TCP
++stream, 8 s, rx-gro-hw on), together with the previous commit:
++
++                      switch drops   retransmits   Mbit/s
++  before                   600-900       600-1000  916-922
++  after                          0         40-180  919-927
++
++Signed-off-by: Benjamin Larsson <banan@ludd.ltu.se>
++---
++ drivers/net/ethernet/airoha/airoha_eth.c  | 3 +++
++ drivers/net/ethernet/airoha/airoha_regs.h | 1 +
++ 2 files changed, 4 insertions(+)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.c
+++++ b/drivers/net/ethernet/airoha/airoha_eth.c
++@@ -732,6 +732,9 @@ static int airoha_fe_init(struct airoha_eth *eth)
++ 			airoha_fe_wr(eth, EN7523_QDMA_FC_MAPPING(i) + 0x2000,
++ 				     0x00400040);
++ 		}
+++		/* The switch never pauses the FE: pace it to 1G (2500 B/20 us). */
+++		airoha_fe_wr(eth, REG_FE_CPORT_SHPR_CFG,
+++			     BIT(31) | (2500 << 8) | (1 << 1));
++ 	}
++ 
++ 	airoha_fe_clear(eth, REG_FE_CPORT_CFG, FE_CPORT_QUEUE_XFC_MASK);
++--- a/drivers/net/ethernet/airoha/airoha_regs.h
+++++ b/drivers/net/ethernet/airoha/airoha_regs.h
++@@ -215,6 +215,7 @@
++ #define FE_CPORT_QUEUE_XFC_MASK		BIT(24)
++ #define FE_CPORT_FE2SW_IPG		GENMASK(15, 8)
++ #define FE_CPORT_SW2FE_IPG		GENMASK(7, 0)
+++#define REG_FE_CPORT_SHPR_CFG		(GDM1_BASE + 0x48)
++ 
++ #define REG_FE_GDM_MIB_CLEAR(_n)	(GDM_BASE(_n) + 0xf0)
++ #define FE_GDM_MIB_RX_CLEAR_MASK	BIT(1)
+diff --git a/target/linux/airoha/patches-6.18/938-04-net-airoha-keep-Ethernet-without-the-PPE-table.patch b/target/linux/airoha/patches-6.18/938-04-net-airoha-keep-Ethernet-without-the-PPE-table.patch
+new file mode 100644
+index 0000000000..296f8bc29c
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/938-04-net-airoha-keep-Ethernet-without-the-PPE-table.patch
+@@ -0,0 +1,30 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 00:24:53 +0530
++Subject: [PATCH] net: airoha: keep Ethernet when the PPE table cannot be
++ cleared
++
++A time-out while clearing the flow table made the whole probe fail, and the
++router had no network. Only flow offload uses the table, and it is off by
++default.
++---
++ drivers/net/ethernet/airoha/airoha_ppe.c | 7 +++----
++ 1 file changed, 3 insertions(+), 4 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -2235,11 +2235,10 @@ int airoha_ppe_init(struct airoha_eth *eth)
++ 		return -ENOMEM;
++ 	}
++ 
+++	/* Only flow offload needs the table. Ethernet works without it. */
++ 	err = airoha_ppe_flush_sram_entries(ppe);
++-	if (err) {
++-		dev_err(eth->dev, "Failed to flush SRAM entries during init (err: %d)\n", err);
++-		return err;
++-	}
+++	if (err)
+++		dev_warn(eth->dev, "Failed to flush SRAM entries during init (err: %d)\n", err);
++ 
++ 	err = rhashtable_init(&eth->flow_table, &airoha_flow_table_params);
++ 	if (err) {
+-- 
+2.56.1
+

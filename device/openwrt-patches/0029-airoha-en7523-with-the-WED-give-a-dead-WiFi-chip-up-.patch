@@ -1,0 +1,1459 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 20:00:00 +0530
+Subject: [PATCH] airoha: en7523: with the WED give a dead WiFi chip up, do not
+ reset it
+
+Twice on 2026-12-27 a full reset of the WiFi chip with the WED attached has stopped the
+whole router. The second time it needed a power cut. mt76 starts such a reset by itself,
+after a crash of the firmware or a command without an answer. So with the WED switched
+on, a crash of the WiFi firmware could take the cables down too.
+
+From here on with the WED attached:
+- mt76 never resets the chip in place. The flows go out, the WED stops, the chip loses the
+  bus mastering, and WiFi is off until the router is restarted. The cables go on.
+- Nothing asks such a chip any more: every way to it in mt76 and in the WED driver is
+  closed. An access to a chip that does not answer can block a CPU of this SoC.
+- "echo 7 >sys_recovery" is an error. For a trial the file wed_reset_trial in debugfs
+  allows one, with a mark in the memory for the last panic before each risky step.
+- The WED driver switches the polling of the PCIe port off again after it has reset the
+  unit. The reset switches it on, so it ran during the reset of the chip.
+- One line at the start says what the boot loader has left in the register for the bus
+  timeout. It is only read.
+
+This changes 0023 and 0024: the patch 945 for the kernel, the WED driver, and a new patch
+118 for mt76. What the texts of the two say about a full reset with the WED holds for a
+trial only.
+
+Without the WED nothing changes. All of it stays off by default.
+
+Not tried on the router. Shown on a PC with a made-up chip and WED (tests/wed-driver of
+dttos-mt41p): each cause in turn, and the loss of the chip at any single access to a
+register.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ package/kernel/airoha-wed/Makefile            |   2 +-
+ package/kernel/airoha-wed/src/airoha_wed.c    | 164 +++-
+ package/kernel/mt76/Makefile                  |   2 +-
+ ...t7915-with-a-WED-give-a-dead-chip-up.patch | 883 ++++++++++++++++++
+ ...-keep-the-WED-operations-for-modules.patch |  95 +-
+ 5 files changed, 1103 insertions(+), 43 deletions(-)
+ create mode 100644 package/kernel/mt76/patches/118-wifi-mt76-mt7915-with-a-WED-give-a-dead-chip-up.patch
+
+diff --git a/package/kernel/airoha-wed/Makefile b/package/kernel/airoha-wed/Makefile
+index 9192ef4..0008cd4 100644
+--- a/package/kernel/airoha-wed/Makefile
++++ b/package/kernel/airoha-wed/Makefile
+@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
+ include $(INCLUDE_DIR)/kernel.mk
+ 
+ PKG_NAME:=airoha-wed
+-PKG_RELEASE:=2
++PKG_RELEASE:=3
+ PKG_LICENSE:=GPL-2.0-only
+ 
+ include $(INCLUDE_DIR)/package.mk
+diff --git a/package/kernel/airoha-wed/src/airoha_wed.c b/package/kernel/airoha-wed/src/airoha_wed.c
+index 60d3551..2731946 100644
+--- a/package/kernel/airoha-wed/src/airoha_wed.c
++++ b/package/kernel/airoha-wed/src/airoha_wed.c
+@@ -15,6 +15,7 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/dma-mapping.h>
++#include <linux/io.h>
+ #include <linux/iopoll.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+@@ -51,6 +52,12 @@
+ #define WED_DLY_INT_CFG			0x210
+ #define WED_TX_BM_TKID			0x088
+ 
++/* The bus timeout of the SoC. The stock firmware switches it on for its WiFi: an
++ * access that gets no answer then ends with deadbeef instead of stopping a CPU.
++ * Here it is only read, to know what the boot loader leaves.
++ */
++#define EN7523_BUS_TIMEOUT		0x1fb00060
++
+ /* where the unit finds the interrupt mask and status of the PCIe port */
+ #define WED_PCIE_INTM_STATUS		0x04200424
+ 
+@@ -125,6 +132,10 @@ struct mtk_wed_hw {
+ 	bool flows_wait;
+ 	/* the unit did not come to rest, and so the chip was not reset */
+ 	bool busy;
++	/* The chip does not answer any more. From then on until detach nothing in
++	 * here touches it, and the unit stays off. Set in any context.
++	 */
++	bool chip_lost;
+ 	int irq;
+ 	int index;
+ };
+@@ -188,11 +199,31 @@ wdma_clr(struct mtk_wed_device *dev, u32 reg, u32 mask)
+ 	wdma_w32(dev, reg, wdma_r32(dev, reg) & ~mask);
+ }
+ 
+-/* a register of the WiFi chip, by its bus address */
++static bool
++wed_chip_lost(struct mtk_wed_device *dev)
++{
++	return READ_ONCE(dev->hw->chip_lost);
++}
++
++/* The only ways from here to a register of the WiFi chip */
++static void
++wlan_writel(struct mtk_wed_device *dev, u32 val, void __iomem *reg)
++{
++	if (!wed_chip_lost(dev))
++		writel(val, reg);
++}
++
++static u32
++wlan_readl(struct mtk_wed_device *dev, void __iomem *reg)
++{
++	return wed_chip_lost(dev) ? 0 : readl(reg);
++}
++
++/* by its bus address */
+ static void
+ wlan_w32(struct mtk_wed_device *dev, u32 phys, u32 val)
+ {
+-	writel(val, dev->wlan.base + phys - dev->wlan.phy_base);
++	wlan_writel(dev, val, dev->wlan.base + phys - dev->wlan.phy_base);
+ }
+ 
+ static int
+@@ -633,7 +664,7 @@ wed_flows_allow(struct mtk_wed_device *dev, int err)
+ 	if (err)
+ 		dev_err(dev->hw->dev, "no flows in hardware, WiFi goes on: %d\n",
+ 			err);
+-	WRITE_ONCE(dev->running, !err);
++	WRITE_ONCE(dev->running, !err && !wed_chip_lost(dev));
+ }
+ 
+ static void
+@@ -656,6 +687,9 @@ mtk_wed_start(struct mtk_wed_device *dev, u32 irq_mask)
+ 	struct mtk_wed_hw *hw = dev->hw;
+ 	int err = 0;
+ 
++	if (wed_chip_lost(dev))
++		return;
++
+ 	wed_hw_init(dev);
+ 	wed_configure_irq(dev, irq_mask);
+ 
+@@ -811,6 +845,9 @@ wed_check_idle(struct mtk_wed_device *dev)
+ static void
+ mtk_wed_reset_dma(struct mtk_wed_device *dev)
+ {
++	if (wed_chip_lost(dev))
++		return;
++
+ 	/* In a full reset all of this was done before the chip went off, and
+ 	 * more. It is back now, and the rings come next, as at the first start.
+ 	 */
+@@ -820,6 +857,23 @@ mtk_wed_reset_dma(struct mtk_wed_device *dev)
+ 		wed_reset_dma(dev);
+ }
+ 
++/* The unit asks the PCIe port for its interrupts by itself, on and on */
++static int
++wed_poll_off(struct mtk_wed_device *dev)
++{
++	u32 val;
++
++	wed_w32(dev, MTK_WED_PCIE_INT_TRIGGER, 0);
++	wed_w32(dev, MTK_WED_PCIE_INT_CTRL, 0);
++	val = wed_r32(dev, MTK_WED_PCIE_INT_CTRL);
++	if (!(val & MTK_WED_PCIE_INT_CTRL_POLL_EN))
++		return 0;
++
++	dev_err(dev->hw->dev, "still asks the PCIe port: %08x\n", val);
++
++	return -EIO;
++}
++
+ /* The WiFi chip goes into a full reset ("done" is false) and comes back.
+  *
+  * The unit asks the chip for interrupts and rings by itself. When the chip
+@@ -839,6 +893,9 @@ mtk_wed_chip_reset(struct mtk_wed_device *dev, bool done)
+ 	struct mtk_wed_hw *hw = dev->hw;
+ 	int err;
+ 
++	if (wed_chip_lost(dev))
++		return -EIO;
++
+ 	if (done) {
+ 		hw->flows_wait = false;
+ 		err = wed_flows_check(dev);
+@@ -855,14 +912,16 @@ mtk_wed_chip_reset(struct mtk_wed_device *dev, bool done)
+ 	wed_reset_dma(dev);
+ 	dev_info(hw->dev, "full reset: flows, DMA and interrupts are off\n");
+ 
+-	wed_w32(dev, MTK_WED_PCIE_INT_TRIGGER, 0);
+-	wed_w32(dev, MTK_WED_PCIE_INT_CTRL, 0);
++	wed_poll_off(dev);
+ 	wed_clr(dev, MTK_WED_CTRL,
+ 		MTK_WED_CTRL_WDMA_INT_AGENT_EN | MTK_WED_CTRL_WPDMA_INT_AGENT_EN);
+ 
+ 	err = wed_check_idle(dev);
+ 	if (!err)
+ 		err = wed_reset(dev, MTK_WED_RESET_WED);
++	/* the reset has switched the polling on again */
++	if (!err)
++		err = wed_poll_off(dev);
+ 	WRITE_ONCE(hw->busy, !!err);
+ 
+ 	dev_info(hw->dev, "full reset: the unit is %s\n",
+@@ -871,6 +930,40 @@ mtk_wed_chip_reset(struct mtk_wed_device *dev, bool done)
+ 	return err;
+ }
+ 
++/* The WiFi chip does not answer any more, and nobody will reset it.
++ *
++ * First, in any context: the interrupt is off, there are no new flows, and from
++ * here nobody touches the chip again. Then, with "stop", when it may take a while:
++ * the flows in hardware, the DMA, the agents and the polling, all by registers of
++ * our own. No reset of the unit here: it may still wait for an answer of the chip.
++ * What is in memory stays until detach. The second part can run again.
++ */
++static void
++mtk_wed_chip_lost(struct mtk_wed_device *dev, bool stop)
++{
++	struct mtk_wed_hw *hw = dev->hw;
++	bool busy;
++
++	WRITE_ONCE(hw->chip_lost, true);
++	WRITE_ONCE(dev->running, false);
++	wed_set_ext_int(dev, false);
++	wed_w32(dev, MTK_WED_INT_MASK, 0);
++	if (!stop)
++		return;
++
++	hw->flows_wait = true;
++	wed_set_chip_off(hw, true);
++	wed_deinit(dev);
++	busy = !!wed_poll_off(dev);
++	if (wed_check_idle(dev))
++		busy = true;
++	WRITE_ONCE(hw->busy, busy);
++
++	dev_info(hw->dev, "the WiFi chip is lost: %s, the unit is %s\n",
++		 hw->flows_left ? "flows are left in hardware" : "no flows any more",
++		 busy ? "still at work" : "off");
++}
++
+ /* ---- Attach and detach ---- */
+ 
+ /* The WED for the PCIe port with the chip. Both ports have their own domain and
+@@ -917,8 +1010,12 @@ __mtk_wed_detach(struct mtk_wed_device *dev)
+ 	wed_deinit(dev);
+ 
+ 	err = wdma_rx_reset(dev);
+-	if (wed_reset(dev, MTK_WED_RESET_WED))
++	if (wed_chip_lost(dev) && wed_check_idle(dev))
++		err = -ETIMEDOUT;	/* it waits for the chip, so no reset */
++	else if (wed_reset(dev, MTK_WED_RESET_WED))
+ 		err = -ETIMEDOUT;
++	if (wed_chip_lost(dev))
++		wed_poll_off(dev);
+ 
+ 	if (!err) {
+ 		wed_tx_buffer_free(dev);
+@@ -936,6 +1033,7 @@ __mtk_wed_detach(struct mtk_wed_device *dev)
+ 	hw->chip_off = false;
+ 	hw->flows_wait = false;
+ 	hw->busy = false;
++	hw->chip_lost = false;
+ 
+ 	memset(dev, 0, sizeof(*dev));
+ 	hw->wed_dev = NULL;
+@@ -1044,6 +1142,9 @@ mtk_wed_tx_ring_setup(struct mtk_wed_device *dev, int idx, void __iomem *regs,
+ 	if (WARN_ON(idx < 0 || idx >= ARRAY_SIZE(dev->tx_ring)))
+ 		return -EINVAL;
+ 
++	if (wed_chip_lost(dev))
++		return -EIO;
++
+ 	ring = &dev->tx_ring[idx];
+ 	if (!ring->desc && wed_ring_alloc(dev, ring, WED_TX_RING_SIZE))
+ 		return -ENOMEM;
+@@ -1066,10 +1167,10 @@ mtk_wed_tx_ring_setup(struct mtk_wed_device *dev, int idx, void __iomem *regs,
+ 	wed_w32(dev, wed_ring + MTK_WED_RING_OFS_CPU_IDX, 0);
+ 	wed_w32(dev, wed_ring + MTK_WED_RING_OFS_DMA_IDX, 0);
+ 
+-	writel(ring->desc_phys, regs + MTK_WED_RING_OFS_BASE);
+-	writel(ring->size, regs + MTK_WED_RING_OFS_COUNT);
+-	writel(0, regs + MTK_WED_RING_OFS_CPU_IDX);
+-	writel(0, regs + MTK_WED_RING_OFS_DMA_IDX);
++	wlan_writel(dev, ring->desc_phys, regs + MTK_WED_RING_OFS_BASE);
++	wlan_writel(dev, ring->size, regs + MTK_WED_RING_OFS_COUNT);
++	wlan_writel(dev, 0, regs + MTK_WED_RING_OFS_CPU_IDX);
++	wlan_writel(dev, 0, regs + MTK_WED_RING_OFS_DMA_IDX);
+ 
+ 	return 0;
+ }
+@@ -1080,12 +1181,15 @@ mtk_wed_txfree_ring_setup(struct mtk_wed_device *dev, void __iomem *regs)
+ 	struct mtk_wed_ring *ring = &dev->txfree_ring;
+ 	int i;
+ 
++	if (wed_chip_lost(dev))
++		return -EIO;
++
+ 	ring->reg_base = MTK_WED_RING_RX(WED_TXFREE_RING);
+ 	ring->wpdma = regs;
+ 
+ 	/* base, count and CPU index: mt76 has filled the ring of the chip */
+ 	for (i = 0; i < 12; i += 4) {
+-		u32 val = readl(regs + i);
++		u32 val = wlan_readl(dev, regs + i);
+ 
+ 		wed_w32(dev, ring->reg_base + i, val);
+ 		wed_w32(dev, MTK_WED_WPDMA_RING_RX(WED_TXFREE_RING) + i, val);
+@@ -1138,6 +1242,10 @@ mtk_wed_irq_set_mask(struct mtk_wed_device *dev, u32 mask)
+ 	if (READ_ONCE(dev->hw->chip_off))
+ 		return;
+ 
++	/* or its interrupt handler, before "stop": the line has to go off */
++	if (wed_chip_lost(dev))
++		mask = 0;
++
+ 	wed_set_ext_int(dev, !!mask);
+ 	wed_w32(dev, MTK_WED_INT_MASK, mask);
+ }
+@@ -1208,6 +1316,14 @@ mtk_wed_setup_tc(struct mtk_wed_device *wed, struct net_device *dev,
+ 	}
+ }
+ 
++/* ---- A step after which the router may stop, in a trial ---- */
++
++static void
++mtk_wed_mark(struct mtk_wed_device *dev, const char *what)
++{
++	airoha_wed_ops_mark(what);
++}
++
+ /* ---- What only version 2 and 3 can do ---- */
+ 
+ static int
+@@ -1277,6 +1393,8 @@ static const struct mtk_wed_ops airoha_wed_ops = {
+ 	.setup_tc		= mtk_wed_setup_tc,
+ 	.wcid_flush		= mtk_wed_wcid_flush,
+ 	.chip_reset		= mtk_wed_chip_reset,
++	.chip_lost		= mtk_wed_chip_lost,
++	.mark			= mtk_wed_mark,
+ 
+ 	.rx_ring_setup		= mtk_wed_rx_ring_setup,
+ 	.msg_update		= mtk_wed_msg_update,
+@@ -1359,7 +1477,7 @@ wed_txinfo_show(struct seq_file *s, void *data)
+ {
+ 	struct mtk_wed_hw *hw = s->private;
+ 	struct mtk_wed_device *dev;
+-	bool busy;
++	bool busy, lost;
+ 	int i, j;
+ 
+ 	mutex_lock(&hw_lock);
+@@ -1374,10 +1492,13 @@ wed_txinfo_show(struct seq_file *s, void *data)
+ 	 * own registers can be read. They tell what is at work.
+ 	 */
+ 	busy = READ_ONCE(hw->busy);
+-	if (hw->chip_off && !busy) {
++	lost = wed_chip_lost(dev);
++	if (hw->chip_off && !busy && !lost) {
+ 		seq_puts(s, "full reset of the WiFi chip\n");
+ 		goto unlock;
+ 	}
++	if (lost)
++		seq_puts(s, "the WiFi chip is lost, only registers of the unit\n");
+ 	if (busy)
+ 		seq_puts(s, "still at work, so the WiFi chip was not reset\n");
+ 
+@@ -1412,7 +1533,7 @@ wed_txinfo_show(struct seq_file *s, void *data)
+ 			      hw->regs + MTK_WED_RING_TX(i));
+ 		wed_dump_ring(s, "WED to chip", i,
+ 			      hw->regs + MTK_WED_WPDMA_RING_TX(i));
+-		if (dev->tx_ring[i].wpdma && !busy)
++		if (dev->tx_ring[i].wpdma && !busy && !wed_chip_lost(dev))
+ 			wed_dump_ring(s, "chip", i, dev->tx_ring[i].wpdma);
+ 	}
+ 	wed_dump_ring(s, "TX free", WED_TXFREE_RING,
+@@ -1439,6 +1560,19 @@ wed_no_unit_left(void)
+ 	return true;
+ }
+ 
++static void
++wed_show_bus_timeout(struct device *dev)
++{
++	void __iomem *reg = ioremap(EN7523_BUS_TIMEOUT, 4);
++
++	if (!reg)
++		return;
++
++	dev_info(dev, "bus timeout %08x is %08x, only read\n",
++		 EN7523_BUS_TIMEOUT, readl(reg));
++	iounmap(reg);
++}
++
+ /* Writes no register. That starts with mtk_wed_attach(). */
+ static int
+ airoha_wed_probe(struct platform_device *pdev)
+@@ -1502,6 +1636,8 @@ airoha_wed_probe(struct platform_device *pdev)
+ 	rcu_assign_pointer(mtk_soc_wed_ops, &airoha_wed_ops);
+ 	mutex_unlock(&hw_lock);
+ 
++	wed_show_bus_timeout(dev);
++
+ 	snprintf(name, sizeof(name), "wed%d", hw->index);
+ 	hw->debugfs_dir = debugfs_create_dir(name, NULL);
+ 	debugfs_create_file("txinfo", 0400, hw->debugfs_dir, hw,
+diff --git a/package/kernel/mt76/Makefile b/package/kernel/mt76/Makefile
+index 2c083d2..f126353 100644
+--- a/package/kernel/mt76/Makefile
++++ b/package/kernel/mt76/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=mt76
+-PKG_RELEASE:=3
++PKG_RELEASE:=4
+ 
+ PKG_LICENSE:=BSD-3-Clause-Clear
+ PKG_LICENSE_FILES:=
+diff --git a/package/kernel/mt76/patches/118-wifi-mt76-mt7915-with-a-WED-give-a-dead-chip-up.patch b/package/kernel/mt76/patches/118-wifi-mt76-mt7915-with-a-WED-give-a-dead-chip-up.patch
+new file mode 100644
+index 0000000..af0445a
+--- /dev/null
++++ b/package/kernel/mt76/patches/118-wifi-mt76-mt7915-with-a-WED-give-a-dead-chip-up.patch
+@@ -0,0 +1,883 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 20:00:00 +0530
++Subject: [PATCH] wifi: mt76: mt7915: with a WED give a dead chip up instead of
++ resetting it
++
++A full reset with the WED attached has stopped an EN7523 router twice. The second
++time it lived for nearly a minute after it: the firmware of the chip gave no answer,
++mt76 reset the chip again and again, and then the whole router stood still. The likely
++reason, not proven: an access to a register of a chip that does not answer blocks a CPU
++of this SoC for a second or for ever, whoever asks, a CPU or the WED.
++
++So with a WED whose driver has the operation chip_lost, mt76 never resets the chip in
++place any more. Whatever would have started a full reset now ends in
++mt7915_mac_chip_lost():
++- a watchdog interrupt of the firmware,
++- a command without an answer, or one that was refused in a small reset,
++- a small reset with a step that gets no answer in 30 seconds,
++- a firmware that does not start or stop, also in the probe,
++- 7 in sys_recovery is an error now.
++
++At once, in any context: the chip is marked as lost, the interrupts of the WED are off,
++and commands end with an error without waiting. Then, in the reset work: the flows in
++hardware go out, the WED stops by its own registers, both PCIe functions lose the bus
++mastering, and only after that frames are freed. The log has one line that says that
++WiFi is off until the router is restarted, userspace gets a "change" event of the PCI
++device with MT7915_CHIP=lost, and the interfaces go down. No reset of the chip, no
++ieee80211_restart_hw(), no interrupt mask written.
++
++A lost chip is closed on every way: the functions behind mdev->bus, the indices of the
++rings, the copy for crash dumps, and in the WED driver its own accesses. There is no
++crash dump in this case, it would read the memory of the crashed chip. When the driver
++is unloaded it leaves the chip alone, and a new probe refuses it: error_state of the PCI
++device keeps the mark. The probe does not start again without the WED either when the
++chip gave no answer, because that begins with a reset. What cannot be avoided is the one
++access that finds the chip dead, and those before the first timeout.
++
++The small reset (1) stays as it is.
++
++For a trial there is a file wed_reset_trial in debugfs. It takes one sentence, not a
++number, and allows the next 7 for a minute. That does one round, not ten. Before the
++reset the chip leaves its WED mode, and there is a mark in the memory for the last panic
++before the two steps that may stop the router.
++
++Nothing changes without a WED, or with the WED driver of the MediaTek chips, which does
++not have the operation.
++
++Seen on the router: nothing of this yet. The functions run on a PC against a made-up
++chip and WED (tests/wed-driver of dttos-mt41p).
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ dma.h            |   9 ++-
++ mmio.c           |  14 ++++
++ mt76.h           |   5 ++
++ mt7915/debugfs.c |  55 +++++++++++++-
++ mt7915/dma.c     |  11 +++
++ mt7915/init.c    |   6 ++
++ mt7915/mac.c     | 228 ++++++++++++++++++++++++++++++++++++++++++++++++-------
++ mt7915/mcu.c     |  32 +++++---
++ mt7915/mmio.c    |   5 ++
++ mt7915/mt7915.h  |  47 +++++++++++-
++ mt7915/pci.c     |  60 ++++++++++++++-
++ 11 files changed, 426 insertions(+), 46 deletions(-)
++
++--- a/dma.h
+++++ b/dma.h
++@@ -103,17 +103,20 @@ mt76_dma_handle_write(struct mt76_queue *q, u32 offset, u32 val)
++ 	return false;
++ }
++ 
+++/* A chip that is lost has no index: ~0 is beyond the end of each ring. */
++ #define Q_READ(_q, _field) ({						\
++ 	u32 _offset = offsetof(struct mt76_queue_regs, _field);		\
++-	u32 _val;							\
++-	if (!mt76_dma_handle_read(_q, _offset, &_val))			\
+++	u32 _val = ~0;							\
+++	if (likely(!READ_ONCE((_q)->dev->mmio.lost)) &&			\
+++	    !mt76_dma_handle_read(_q, _offset, &_val))			\
++ 		_val = readl(&(_q)->regs->_field);			\
++ 	_val;								\
++ })
++ 
++ #define Q_WRITE(_q, _field, _val)	do {				\
++ 	u32 _offset = offsetof(struct mt76_queue_regs, _field);		\
++-	if (!mt76_dma_handle_write(_q, _offset, _val))			\
+++	if (likely(!READ_ONCE((_q)->dev->mmio.lost)) &&			\
+++	    !mt76_dma_handle_write(_q, _offset, _val))			\
++ 		writel(_val, &(_q)->regs->_field);			\
++ } while (0)
++ 
++--- a/mmio.c
+++++ b/mmio.c
++@@ -11,6 +11,9 @@ static u32 mt76_mmio_rr(struct mt76_dev *dev, u32 offset)
++ {
++ 	u32 val;
++ 
+++	if (unlikely(READ_ONCE(dev->mmio.lost)))
+++		return 0;
+++
++ 	val = readl(dev->mmio.regs + offset);
++ 	trace_reg_rr(dev, offset, val);
++ 
++@@ -19,6 +22,9 @@ static u32 mt76_mmio_rr(struct mt76_dev *dev, u32 offset)
++ 
++ static void mt76_mmio_wr(struct mt76_dev *dev, u32 offset, u32 val)
++ {
+++	if (unlikely(READ_ONCE(dev->mmio.lost)))
+++		return;
+++
++ 	trace_reg_wr(dev, offset, val);
++ 	writel(val, dev->mmio.regs + offset);
++ }
++@@ -35,6 +41,9 @@ static void mt76_mmio_write_copy(struct mt76_dev *dev, u32 offset,
++ {
++ 	int i;
++ 
+++	if (unlikely(READ_ONCE(dev->mmio.lost)))
+++		return;
+++
++ 	for (i = 0; i + 4 <= len; i += 4)
++ 		writel(get_unaligned_le32(data + i),
++ 		       dev->mmio.regs + offset + i);
++@@ -52,6 +61,11 @@ static void mt76_mmio_read_copy(struct mt76_dev *dev, u32 offset,
++ {
++ 	int i;
++ 
+++	if (unlikely(READ_ONCE(dev->mmio.lost))) {
+++		memset(data, 0, len);
+++		return;
+++	}
+++
++ 	for (i = 0; i + 4 <= len; i += 4)
++ 		put_unaligned_le32(readl(dev->mmio.regs + offset + i),
++ 				   data + i);
++--- a/mt76.h
+++++ b/mt76.h
++@@ -804,6 +804,11 @@ struct mt76_mmio {
++ 	spinlock_t irq_lock;
++ 	u32 irqmask;
++ 
+++	/* The chip does not answer any more, and asking it again could stop the
+++	 * bus. Reads give 0, writes go nowhere. Never taken back.
+++	 */
+++	bool lost;
+++
++ 	struct mtk_wed_device wed;
++ 	struct mtk_wed_device wed_hif2;
++ 	struct completion wed_reset;
++--- a/mt7915/debugfs.c
+++++ b/mt7915/debugfs.c
++@@ -60,6 +60,9 @@ mt7915_sys_recovery_set(struct file *file, const char __user *user_buf,
++ 	if (ret)
++ 		return ret;
++ 
+++	if (mt7915_chip_is_lost(dev))
+++		return -EIO;
+++
++ 	switch (val) {
++ 	/*
++ 	 * 0: grab firmware current SER state.
++@@ -90,8 +93,10 @@ mt7915_sys_recovery_set(struct file *file, const char __user *user_buf,
++ 
++ 	/* enable full chip reset */
++ 	case SER_SET_RECOVER_FULL:
++-		if (mt7915_mac_full_reset_retry(dev))
+++		if (mt7915_wed_no_reset(dev)) {
+++			ret = mt7915_mac_wed_trial(dev);
++ 			break;
+++		}
++ 
++ 		mt76_set(dev, MT_WFDMA0_MCU_HOST_INT_ENA, MT_MCU_CMD_WDT_MASK);
++ 		ret = mt7915_mcu_set_ser(dev, 1, 3, band);
++@@ -123,7 +128,7 @@ mt7915_sys_recovery_get(struct file *file, char __user *user_buf,
++ 	char *buff;
++ 	int desc = 0;
++ 	ssize_t ret;
++-	static const size_t bufsz = 1024;
+++	static const size_t bufsz = 1280;
++ 
++ 	buff = kmalloc(bufsz, GFP_KERNEL);
++ 	if (!buff)
++@@ -151,6 +156,14 @@ mt7915_sys_recovery_get(struct file *file, char __user *user_buf,
++ 	desc += scnprintf(buff + desc, bufsz - desc,
++ 			  "8: trigger firmware crash\n");
++ 
+++	if (mt7915_chip_is_lost(dev))
+++		desc += scnprintf(buff + desc, bufsz - desc,
+++				  "\nThe chip is lost (%s). WiFi is off until a restart.\n",
+++				  dev->recovery.lost);
+++	else if (mt7915_wed_no_reset(dev))
+++		desc += scnprintf(buff + desc, bufsz - desc,
+++				  "\nWith the WED attached 7 is an error, and 8 ends WiFi.\n");
+++
++ 	/* SER statistics */
++ 	desc += scnprintf(buff + desc, bufsz - desc,
++ 			  "\nlet's dump firmware SER statistics...\n");
++@@ -201,6 +214,41 @@ static const struct file_operations mt7915_sys_recovery_ops = {
++ 	.llseek = default_llseek,
++ };
++ 
+++/* Not a number and not a parameter, so that nobody sets it by accident: exactly
+++ * these words, and within a minute a 7 in sys_recovery. Both are used up then.
+++ */
+++#define MT7915_WED_TRIAL	"one full reset with the WED attached, the router may stop"
+++
+++static ssize_t
+++mt7915_wed_trial_set(struct file *file, const char __user *user_buf,
+++		     size_t count, loff_t *ppos)
+++{
+++	struct mt7915_dev *dev = file->private_data;
+++	char buf[sizeof(MT7915_WED_TRIAL) + 1] = {};
+++
+++	if (count >= sizeof(buf))
+++		return -EINVAL;
+++	if (copy_from_user(buf, user_buf, count))
+++		return -EFAULT;
+++	if (count && buf[count - 1] == '\n')
+++		buf[count - 1] = 0;
+++	if (strcmp(buf, MT7915_WED_TRIAL))
+++		return -EINVAL;
+++
+++	spin_lock_bh(&dev->mt76.lock);
+++	dev->recovery.wed_trial_until = (jiffies + 60 * HZ) ?: 1;
+++	spin_unlock_bh(&dev->mt76.lock);
+++	dev_warn(dev->mt76.dev, "the next 7 resets the chip with the WED attached\n");
+++
+++	return count;
+++}
+++
+++static const struct file_operations mt7915_wed_trial_ops = {
+++	.write = mt7915_wed_trial_set,
+++	.open = simple_open,
+++	.llseek = default_llseek,
+++};
+++
++ static int mt7915_vow_atf_set(void *data, u64 val)
++ {
++ 	struct mt7915_dev *dev = data;
++@@ -1297,6 +1345,9 @@ int mt7915_init_debugfs(struct mt7915_phy *phy)
++ 	debugfs_create_file("rf_regval", 0600, dir, dev, &fops_rf_regval);
++ 	if (!is_mt7915(&dev->mt76))
++ 		debugfs_create_file("vow_atf", 0600, dir, dev, &fops_vow_atf);
+++	if (mt7915_wed_no_reset(dev) && !ext_phy)
+++		debugfs_create_file("wed_reset_trial", 0200, dir, dev,
+++				    &mt7915_wed_trial_ops);
++ 
++ 	if (!dev->dbdc_support || phy->mt76->band_idx) {
++ 		debugfs_create_u32("dfs_hw_pattern", 0400, dir,
++--- a/mt7915/dma.c
+++++ b/mt7915/dma.c
++@@ -301,6 +301,16 @@ static void mt7915_dma_wed_v1_restore(struct mt7915_dev *dev)
++ 	dev->wed_dma.saved = false;
++ }
++ 
+++/* Before the chip is reset with a WED attached, after mt7915_dma_wed_off(): it
+++ * does not come back in the middle of a mode that nobody serves.
+++ */
+++void mt7915_dma_wed_mode_off(struct mt7915_dev *dev)
+++{
+++	mt7915_dma_wed_v1_restore(dev);
+++	mt76_clear(dev, MT_WFDMA_HOST_CONFIG, MT_WFDMA_HOST_CONFIG_WED);
+++	mt7915_wed_reset_step(dev, "the chip is out of its WED mode");
+++}
+++
++ int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset)
++ {
++ 	struct mt76_dev *mdev = &dev->mt76;
++@@ -690,6 +700,7 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
++ 	/* reset wfsys */
++ 	if (force) {
++ 		mt7915_wed_reset_step(dev, "the chip goes into reset");
+++		mt7915_wed_trial_mark(dev, "WED trial: chip reset");
++ 		mt7915_wfsys_reset(dev);
++ 		mt7915_wed_reset_step(dev, "the chip is out of reset");
++ 	}
++--- a/mt7915/init.c
+++++ b/mt7915/init.c
++@@ -910,6 +910,9 @@ static void mt7915_stop_hardware(struct mt7915_dev *dev)
++ 			napi_disable(&dev->mt76.napi[i]);
++ 	}
++ 	mt7915_mcu_exit(dev);
+++	/* before the frames and the rings are freed */
+++	if (mt7915_chip_is_lost(dev))
+++		mt7915_mac_chip_off(dev);
++ 	mt76_connac2_tx_token_put(&dev->mt76);
++ 	mt7915_dma_cleanup(dev);
++ 	tasklet_disable(&dev->mt76.irq_tasklet);
++@@ -1301,6 +1304,9 @@ static void mt7915_set_hw_init_done(struct mt7915_dev *dev, bool done)
++ {
++ 	spin_lock_bh(&dev->mt76.lock);
++ 	dev->recovery.hw_init_done = done;
+++	/* lost in the last steps, where nobody looks for errors */
+++	if (done && mt7915_chip_is_lost(dev))
+++		queue_work(dev->mt76.wq, &dev->reset_work);
++ 	spin_unlock_bh(&dev->mt76.lock);
++ }
++ 
++--- a/mt7915/mac.c
+++++ b/mt7915/mac.c
++@@ -2,6 +2,7 @@
++ /* Copyright (C) 2020 MediaTek Inc. */
++ 
++ #include <linux/etherdevice.h>
+++#include <linux/rtnetlink.h>
++ #include <linux/timekeeping.h>
++ #include "coredump.h"
++ #include "mt7915.h"
++@@ -1367,18 +1368,16 @@ mt7915_mac_restart(struct mt7915_dev *dev)
++ 	if (mtk_wed_device_active(&mdev->mmio.wed)) {
++ 		ret = mt7915_dma_wed_off(dev);
++ 		if (ret) {
++-			/* From here on the firmware gets no command. Each one
++-			 * that is refused would ask for the next full reset.
++-			 */
++-			WRITE_ONCE(dev->recovery.wed_busy, true);
++ 			dev_err(mdev->dev,
++-				"no reset of the chip with a busy WED, WiFi stays off\n");
+++				"no reset of the chip with a busy WED\n");
++ 			mt76_for_each_q_rx(mdev, i) {
++ 				if (mdev->q_rx[i].ndesc)
++ 					napi_enable(&dev->mt76.napi[i]);
++ 			}
++ 			goto out;
++ 		}
+++		if (mt7915_wed_no_reset(dev))
+++			mt7915_dma_wed_mode_off(dev);
++ 	}
++ 
++ 	/* token reinit */
++@@ -1430,6 +1429,7 @@ mt7915_mac_restart(struct mt7915_dev *dev)
++ 	}
++ 
++ 	/* load firmware */
+++	mt7915_wed_trial_mark(dev, "WED trial: firmware load");
++ 	ret = mt7915_mcu_init_firmware(dev);
++ 	if (ret)
++ 		goto out;
++@@ -1577,6 +1577,7 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
++ 	struct mt7915_twt_flow *flow, *tmp;
++ 	struct mt76_phy *ext_phy;
++ 	struct mt7915_phy *phy2;
+++	bool lost;
++ 	int i, ret;
++ 
++ 	ext_phy = dev->mt76.phys[MT_BAND1];
++@@ -1610,9 +1611,21 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
++ 
++ 	for (i = 0; i < 10; i++) {
++ 		ret = mt7915_mac_restart(dev);
++-		/* a WED that did not stop will not do so in the next round */
++-		if (!ret || READ_ONCE(dev->recovery.wed_busy))
+++		if (!ret)
++ 			break;
+++
+++		/* The one round of a trial. mac80211 gets no restart either: it
+++		 * would only bring the next commands, and with them the next
+++		 * reset. The reset work does the rest.
+++		 */
+++		spin_lock_bh(&dev->mt76.lock);
+++		lost = mt7915_mac_chip_lost(dev, "a full reset failed");
+++		spin_unlock_bh(&dev->mt76.lock);
+++		if (lost) {
+++			dev->recovery.hw_full_reset = false;
+++			mutex_unlock(&dev->mt76.mutex);
+++			return;
+++		}
++ 	}
++ 
++ 	if (ret)
++@@ -1676,6 +1689,10 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
++ 	if (ext_phy)
++ 		ieee80211_wake_queues(ext_phy->hw);
++ 
+++	/* lost in the last steps */
+++	if (mt7915_chip_is_lost(dev))
+++		return;
+++
++ 	ieee80211_restart_hw(mt76_hw(dev));
++ 	if (ext_phy)
++ 		ieee80211_restart_hw(ext_phy->hw);
++@@ -1727,9 +1744,160 @@ mt7915_mac_reset_napi_enable(struct mt7915_dev *dev)
++ 	local_bh_enable();
++ }
++ 
+++/* A WED gets its interrupts and rings from the chip by itself, and the way there
+++ * is the one of the CPUs. When the chip does not answer, that way can stay closed
+++ * and the whole router stops. This has happened on an EN7523 in the first seconds
+++ * after a full reset. So with a WED that keeps this promise (it has the operation
+++ * chip_lost) there is no such reset, whatever asks for it: a firmware crash, a
+++ * command without an answer, or a small reset that does not end. The chip is lost
+++ * until the router is restarted. This is the first part, in any context: from now
+++ * on nothing reaches the chip. mt7915_mac_chip_lost_work() has the rest.
+++ *
+++ * False without such a WED, and then nothing has changed.
+++ */
+++bool mt7915_mac_chip_lost(struct mt7915_dev *dev, const char *why)
+++{
+++#ifdef mtk_wed_device_chip_lost
+++	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
+++
+++	lockdep_assert_held(&dev->mt76.lock);
+++
+++	if (mt7915_chip_is_lost(dev))
+++		return true;
+++
+++	if (!mt7915_wed_no_reset(dev))
+++		return false;
+++
+++	dev->recovery.lost = why;
+++	WRITE_ONCE(dev->mt76.mmio.lost, true);
+++	/* commands end at once and ask for no reset */
+++	atomic_set(&dev->mt76.bus_hung, 1);
+++	mtk_wed_device_chip_lost(wed, false);
+++
+++	set_bit(MT76_RESET, &dev->mphy.state);
+++	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+++	dev->recovery.restart = true;
+++	wake_up(&dev->mt76.mcu.wait);
+++	/* before that it is the end of the probe, which cleans up */
+++	if (dev->recovery.hw_init_done)
+++		queue_work(dev->mt76.wq, &dev->reset_work);
+++	wake_up(&dev->reset_wait);
+++
+++	return true;
+++#else
+++	return false;
+++#endif
+++}
+++
+++/* The flows, the WED by its own registers, then the bus mastering of the chip:
+++ * after this neither can reach into memory that is freed. Can run again.
+++ */
+++void mt7915_mac_chip_off(struct mt7915_dev *dev)
+++{
+++#ifdef mtk_wed_device_chip_lost
+++	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
+++		mtk_wed_device_chip_lost(&dev->mt76.mmio.wed, true);
+++#endif
+++	if (dev_is_pci(dev->mt76.dev))
+++		mt7915_pci_chip_off(dev);
+++}
+++
+++static void
+++mt7915_mac_chip_lost_work(struct mt7915_dev *dev)
+++{
+++	struct mt76_phy *ext_phy = dev->mt76.phys[MT_BAND1];
+++	char *envp[] = { "MT7915_CHIP=lost", NULL };
+++	struct mt76_dev *mdev = &dev->mt76;
+++	int i;
+++
+++	if (dev->recovery.lost_done)
+++		return;
+++	dev->recovery.lost_done = true;
+++
+++	mt7915_mac_chip_off(dev);
+++
+++	set_bit(MT76_RESET, &dev->mphy.state);
+++	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+++	ieee80211_stop_queues(mt76_hw(dev));
+++	cancel_delayed_work_sync(&dev->mphy.mac_work);
+++	if (ext_phy) {
+++		set_bit(MT76_RESET, &ext_phy->state);
+++		ieee80211_stop_queues(ext_phy->hw);
+++		cancel_delayed_work_sync(&ext_phy->mac_work);
+++	}
+++
+++	wiphy_lock(mt76_hw(dev)->wiphy);
+++	mt76_abort_scan(mdev);
+++	wiphy_unlock(mt76_hw(dev)->wiphy);
+++
+++	/* What was on its way to a station. The frames can belong to a service
+++	 * that also works for the cable, and it would wait for them.
+++	 */
+++	mutex_lock(&mdev->mutex);
+++	mt76_worker_disable(&mdev->tx_worker);
+++	mt76_for_each_q_rx(mdev, i)
+++		napi_disable(&mdev->napi[i]);
+++	napi_disable(&mdev->tx_napi);
+++	tasklet_kill(&mdev->irq_tasklet);
+++
+++	mt76_connac2_tx_token_put(mdev);
+++	idr_init(&mdev->token);
+++	mt76_tx_status_check(mdev, true);
+++
+++	/* as whoever unloads the driver expects them, with nothing to do */
+++	mt76_for_each_q_rx(mdev, i)
+++		napi_enable(&mdev->napi[i]);
+++	napi_enable(&mdev->tx_napi);
+++	mt76_worker_enable(&mdev->tx_worker);
+++	mutex_unlock(&mdev->mutex);
+++
+++	dev_err(mdev->dev,
+++		"WiFi is off until the router is restarted: %s with the WED attached\n",
+++		dev->recovery.lost);
+++	kobject_uevent_env(&mdev->dev->kobj, KOBJ_CHANGE, envp);
+++
+++	/* everybody sees it: the interfaces go down, and up is an error */
+++	rtnl_lock();
+++	cfg80211_shutdown_all_interfaces(mt76_hw(dev)->wiphy);
+++	if (ext_phy)
+++		cfg80211_shutdown_all_interfaces(ext_phy->hw->wiphy);
+++	rtnl_unlock();
+++}
+++
+++/* For a trial, once and within a minute after somebody has asked for it in
+++ * debugfs: a full reset with the WED attached.
+++ */
+++int mt7915_mac_wed_trial(struct mt7915_dev *dev)
+++{
+++	int ret = -EBUSY;
+++
+++	spin_lock_bh(&dev->mt76.lock);
+++	if (!dev->recovery.wed_trial_until ||
+++	    time_after(jiffies, dev->recovery.wed_trial_until)) {
+++		ret = -EOPNOTSUPP;
+++	} else if (dev->recovery.hw_init_done && !dev->recovery.restart) {
+++		WRITE_ONCE(dev->recovery.wed_trial, true);
+++		set_bit(MT76_MCU_RESET, &dev->mphy.state);
+++		dev->recovery.restart = true;
+++		wake_up(&dev->mt76.mcu.wait);
+++		queue_work(dev->mt76.wq, &dev->reset_work);
+++		wake_up(&dev->reset_wait);
+++		ret = 0;
+++	}
+++	dev->recovery.wed_trial_until = 0;
+++	spin_unlock_bh(&dev->mt76.lock);
+++
+++	return ret;
+++}
+++
++ static void
++ mt7915_mac_reset_l1_abort(struct mt7915_dev *dev)
++ {
+++	/* with a WED: before NAPI looks for work in the chip */
+++	spin_lock_bh(&dev->mt76.lock);
+++	mt7915_mac_chip_lost(dev, "a small reset did not end");
+++	spin_unlock_bh(&dev->mt76.lock);
+++
++ 	mt7915_mac_reset_napi_enable(dev);
++ 	mutex_unlock(&dev->mt76.mutex);
++ 
++@@ -1743,7 +1911,8 @@ void mt7915_mac_full_reset_queue(struct mt7915_dev *dev)
++ {
++ 	lockdep_assert_held(&dev->mt76.lock);
++ 
++-	if (READ_ONCE(dev->recovery.wed_busy))
+++	/* with a WED there is none */
+++	if (mt7915_mac_chip_lost(dev, "a command was lost"))
++ 		return;
++ 
++ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
++@@ -1753,25 +1922,6 @@ void mt7915_mac_full_reset_queue(struct mt7915_dev *dev)
++ 	wake_up(&dev->reset_wait);
++ }
++ 
++-/* After a full reset that was called off nothing in the driver starts the next
++- * one. Somebody has to ask for it. False when there was no such reset.
++- */
++-bool mt7915_mac_full_reset_retry(struct mt7915_dev *dev)
++-{
++-	bool retry;
++-
++-	spin_lock_bh(&dev->mt76.lock);
++-	retry = dev->recovery.hw_init_done && !dev->recovery.restart &&
++-		READ_ONCE(dev->recovery.wed_busy);
++-	if (retry) {
++-		WRITE_ONCE(dev->recovery.wed_busy, false);
++-		mt7915_mac_full_reset_queue(dev);
++-	}
++-	spin_unlock_bh(&dev->mt76.lock);
++-
++-	return retry;
++-}
++-
++ /* system error recovery */
++ void mt7915_mac_reset_work(struct work_struct *work)
++ {
++@@ -1784,6 +1934,19 @@ void mt7915_mac_reset_work(struct work_struct *work)
++ 	ext_phy = dev->mt76.phys[MT_BAND1];
++ 	phy2 = ext_phy ? ext_phy->priv : NULL;
++ 
+++	/* Whoever sets "restart" with a WED has marked the chip as lost, but for a
+++	 * trial. This is here in case somebody forgets.
+++	 */
+++	if (dev->recovery.restart && !dev->recovery.wed_trial) {
+++		spin_lock_bh(&dev->mt76.lock);
+++		mt7915_mac_chip_lost(dev, "a full reset was due");
+++		spin_unlock_bh(&dev->mt76.lock);
+++	}
+++	if (mt7915_chip_is_lost(dev)) {
+++		mt7915_mac_chip_lost_work(dev);
+++		return;
+++	}
+++
++ 	/* chip full reset */
++ 	if (dev->recovery.restart) {
++ 		/* disable WA/WM WDT */
++@@ -1796,6 +1959,11 @@ void mt7915_mac_reset_work(struct work_struct *work)
++ 			dev->recovery.wm_reset_count++;
++ 
++ 		mt7915_mac_full_reset(dev);
+++		WRITE_ONCE(dev->recovery.wed_trial, false);
+++		if (mt7915_chip_is_lost(dev)) {
+++			mt7915_mac_chip_lost_work(dev);
+++			return;
+++		}
++ 
++ 		/* enable mcu irq */
++ 		mt7915_irq_enable(dev, MT_INT_MCU_CMD);
++@@ -1967,11 +2135,15 @@ void mt7915_reset(struct mt7915_dev *dev)
++ 	if (!dev->recovery.hw_init_done)
++ 		goto out;
++ 
++-	if (dev->recovery.hw_full_reset || READ_ONCE(dev->recovery.wed_busy))
+++	if (dev->recovery.hw_full_reset || mt7915_chip_is_lost(dev))
++ 		goto out;
++ 
++ 	/* wm/wa exception: do full recovery */
++ 	if (READ_ONCE(dev->recovery.state) & MT_MCU_CMD_WDT_MASK) {
+++		/* a dump would read the memory of the chip, which has crashed */
+++		if (mt7915_mac_chip_lost(dev, "a firmware crash"))
+++			goto out;
+++
++ 		dev->recovery.restart = true;
++ 		dev_info(dev->mt76.dev,
++ 			 "%s indicated firmware crash, attempting recovery\n",
++--- a/mt7915/mcu.c
+++++ b/mt7915/mcu.c
++@@ -180,8 +180,10 @@ mt7915_mcu_parse_response(struct mt76_dev *mdev, int cmd,
++ 		dev_err(mdev->dev, "Message %08x (seq %d) timeout\n",
++ 			cmd, seq);
++ 
+++		/* with a WED the same while the driver starts */
++ 		spin_lock_bh(&dev->mt76.lock);
++-		if (dev->recovery.hw_init_done &&
+++		if (!mt7915_mac_chip_lost(dev, "no answer to a command") &&
+++		    dev->recovery.hw_init_done &&
++ 		    !test_and_set_bit(MT76_MCU_RESET, &dev->mphy.state))
++ 			mt7915_mac_full_reset_queue(dev);
++ 		spin_unlock_bh(&dev->mt76.lock);
++@@ -2620,14 +2622,24 @@ out:
++ 				     MT7915_MCU_CMD_BCN_TEMPLATE, true);
++ }
++ 
+++static int mt7915_mcu_no_answer(struct mt7915_dev *dev, const char *what)
+++{
+++	if (!mt7915_chip_is_lost(dev))
+++		dev_err(dev->mt76.dev, "Timeout for %s\n", what);
+++
+++	spin_lock_bh(&dev->mt76.lock);
+++	mt7915_mac_chip_lost(dev, "the firmware did not start or stop");
+++	spin_unlock_bh(&dev->mt76.lock);
+++
+++	return -EIO;
+++}
+++
++ static int mt7915_driver_own(struct mt7915_dev *dev, u8 band)
++ {
++ 	mt76_wr(dev, MT_TOP_LPCR_HOST_BAND(band), MT_TOP_LPCR_HOST_DRV_OWN);
++ 	if (!mt76_poll_msec(dev, MT_TOP_LPCR_HOST_BAND(band),
++-			    MT_TOP_LPCR_HOST_FW_OWN_STAT, 0, 500)) {
++-		dev_err(dev->mt76.dev, "Timeout for driver own\n");
++-		return -EIO;
++-	}
+++			    MT_TOP_LPCR_HOST_FW_OWN_STAT, 0, 500))
+++		return mt7915_mcu_no_answer(dev, "driver own");
++ 
++ 	/* clear irq when the driver own success */
++ 	mt76_wr(dev, MT_TOP_LPCR_HOST_BAND_IRQ_STAT(band),
++@@ -2643,10 +2655,9 @@ mt7915_firmware_state(struct mt7915_dev *dev, bool wa)
++ 			       wa ? FW_STATE_RDY : FW_STATE_FW_DOWNLOAD);
++ 
++ 	if (!mt76_poll_msec(dev, MT_TOP_MISC, MT_TOP_MISC_FW_STATE,
++-			    state, 1000)) {
++-		dev_err(dev->mt76.dev, "Timeout for initializing firmware\n");
++-		return -EIO;
++-	}
+++			    state, 1000))
+++		return mt7915_mcu_no_answer(dev, "initializing firmware");
+++
++ 	return 0;
++ }
++ 
++@@ -3093,6 +3104,9 @@ int mt7915_mcu_init(struct mt7915_dev *dev)
++ 
++ void mt7915_mcu_exit(struct mt7915_dev *dev)
++ {
+++	if (mt7915_chip_is_lost(dev))
+++		goto out;
+++
++ 	mt76_connac_mcu_restart(&dev->mt76);
++ 	if (mt7915_firmware_state(dev, false)) {
++ 		dev_err(dev->mt76.dev, "Failed to exit mcu\n");
++--- a/mt7915/mmio.c
+++++ b/mt7915/mmio.c
++@@ -521,6 +521,11 @@ void mt7915_memcpy_fromio(struct mt7915_dev *dev, void *buf, u32 offset,
++ {
++ 	u32 addr = __mt7915_reg_addr(dev, offset);
++ 
+++	if (mt7915_chip_is_lost(dev)) {
+++		memset(buf, 0, len);
+++		return;
+++	}
+++
++ 	if (addr) {
++ 		memcpy_fromio(buf, dev->mt76.mmio.regs + addr, len);
++ 		return;
++--- a/mt7915/mt7915.h
+++++ b/mt7915/mt7915.h
++@@ -226,6 +226,8 @@ struct mt7915_hif {
++ 	void __iomem *regs;
++ 	int irq;
++ 	u32 index;
+++	/* a driver has it as its second one */
+++	bool used;
++ };
++ 
++ struct mt7915_phy {
++@@ -318,8 +320,13 @@ struct mt7915_dev {
++ 		bool hw_full_reset;
++ 		bool hw_init_done;
++ 		bool restart;
++-		/* the last full reset was called off, see mt7915_mac_restart() */
++-		bool wed_busy;
+++		/* why the chip was given up, see mt7915_mac_chip_lost() */
+++		const char *lost;
+++		/* what is left to do then has been done */
+++		bool lost_done;
+++		/* for a trial: a full reset with the WED attached all the same */
+++		unsigned long wed_trial_until;
+++		bool wed_trial;
++ 	} recovery;
++ 
++ 	/* protects coredump data */
++@@ -535,12 +542,16 @@ void mt7915_dma_prefetch(struct mt7915_dev *dev);
++ void mt7915_dma_cleanup(struct mt7915_dev *dev);
++ int mt7915_dma_reset(struct mt7915_dev *dev, bool force);
++ int mt7915_dma_wed_off(struct mt7915_dev *dev);
+++void mt7915_dma_wed_mode_off(struct mt7915_dev *dev);
++ int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset);
++ int mt7915_txbf_init(struct mt7915_dev *dev);
++ void mt7915_init_txpower(struct mt7915_phy *phy);
++ void mt7915_reset(struct mt7915_dev *dev);
++ void mt7915_mac_full_reset_queue(struct mt7915_dev *dev);
++-bool mt7915_mac_full_reset_retry(struct mt7915_dev *dev);
+++bool mt7915_mac_chip_lost(struct mt7915_dev *dev, const char *why);
+++void mt7915_mac_chip_off(struct mt7915_dev *dev);
+++int mt7915_mac_wed_trial(struct mt7915_dev *dev);
+++void mt7915_pci_chip_off(struct mt7915_dev *dev);
++ int mt7915_run(struct ieee80211_hw *hw);
++ int mt7915_mcu_init(struct mt7915_dev *dev);
++ int mt7915_mcu_init_firmware(struct mt7915_dev *dev);
++@@ -678,6 +689,36 @@ void mt7915_dual_hif_set_irq_mask(struct mt7915_dev *dev, bool write_reg,
++ 				 _what);					\
++ 	} while (0)
++ 
+++/* The same for a step after which the router may stop, in the memory that
+++ * keeps the last panic. Only for a trial.
+++ */
+++static inline void mt7915_wed_trial_mark(struct mt7915_dev *dev,
+++					 const char *what)
+++{
+++#ifdef mtk_wed_device_mark
+++	if (READ_ONCE(dev->recovery.wed_trial))
+++		mtk_wed_device_mark(&dev->mt76.mmio.wed, what);
+++#endif
+++}
+++
+++/* With this WED the chip is never reset in place, see mt7915_mac_chip_lost() */
+++static inline bool mt7915_wed_no_reset(struct mt7915_dev *dev)
+++{
+++#ifdef mtk_wed_device_chip_lost
+++	struct mtk_wed_device *wed = &dev->mt76.mmio.wed;
+++
+++	return mtk_wed_device_active(wed) && wed->ops->chip_lost;
+++#else
+++	return false;
+++#endif
+++}
+++
+++/* Nothing in the chip may be used any more */
+++static inline bool mt7915_chip_is_lost(struct mt7915_dev *dev)
+++{
+++	return READ_ONCE(dev->mt76.mmio.lost);
+++}
+++
++ static inline void mt7915_irq_enable(struct mt7915_dev *dev, u32 mask)
++ {
++ 	if (dev->hif2)
++--- a/mt7915/pci.c
+++++ b/mt7915/pci.c
++@@ -43,6 +43,7 @@ static struct mt7915_hif *mt7915_pci_get_hif2(u32 idx)
++ 
++ 		get_device(hif->dev);
++ 		hif->index = idx;
+++		WRITE_ONCE(hif->used, true);
++ 		goto out;
++ 	}
++ 	hif = NULL;
++@@ -58,9 +59,59 @@ static void mt7915_put_hif2(struct mt7915_hif *hif)
++ 	if (!hif)
++ 		return;
++ 
+++	WRITE_ONCE(hif->used, false);
++ 	put_device(hif->dev);
++ }
++ 
+++/* Config space: no register of the chip */
+++static void mt7915_pci_function_off(struct pci_dev *pdev)
+++{
+++	u16 cmd = 0;
+++
+++	if (pci_channel_offline(pdev))
+++		return;
+++
+++	pci_clear_master(pdev);
+++	pci_intx(pdev, 0);
+++	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
+++	dev_info(&pdev->dev, "no bus mastering any more, command register %04x\n",
+++		 cmd);
+++
+++	/* for whoever loads the driver again, and for the PCI core */
+++	pdev->error_state = pci_channel_io_perm_failure;
+++}
+++
+++/* A chip that is lost does not get at the memory again, by none of its two
+++ * functions. With a WED the driver does not use the second one, so nobody has
+++ * taken it.
+++ */
+++void mt7915_pci_chip_off(struct mt7915_dev *dev)
+++{
+++	struct mt7915_hif *hif;
+++	struct device *hif_dev;
+++
+++	mt7915_pci_function_off(to_pci_dev(dev->mt76.dev));
+++
+++	do {
+++		hif_dev = NULL;
+++
+++		spin_lock_bh(&hif_lock);
+++		list_for_each_entry(hif, &hif_list, list) {
+++			if (READ_ONCE(hif->used) ||
+++			    pci_channel_offline(to_pci_dev(hif->dev)))
+++				continue;
+++
+++			hif_dev = get_device(hif->dev);
+++			break;
+++		}
+++		spin_unlock_bh(&hif_lock);
+++
+++		if (hif_dev)
+++			mt7915_pci_function_off(to_pci_dev(hif_dev));
+++		put_device(hif_dev);
+++	} while (hif_dev);
+++}
+++
++ static struct mt7915_hif *mt7915_pci_init_hif2(struct pci_dev *pdev)
++ {
++ 	struct pci_dev *tmp_pdev;
++@@ -215,6 +266,12 @@ static int mt7915_pci_probe(struct pci_dev *pdev,
++ 	void *grp;
++ 	int ret;
++ 
+++	if (pci_channel_offline(pdev)) {
+++		dev_err(&pdev->dev,
+++			"the chip was lost with a WED attached, no WiFi until the router is restarted\n");
+++		return -ENODEV;
+++	}
+++
++ 	grp = devres_open_group(&pdev->dev, NULL, GFP_KERNEL);
++ 	if (!grp)
++ 		return -ENOMEM;
++@@ -225,7 +282,8 @@ static int mt7915_pci_probe(struct pci_dev *pdev,
++ 		return 0;
++ 	}
++ 
++-	if (!wed)
+++	/* the second start would be a reset of a chip that does not answer */
+++	if (!wed || pci_channel_offline(pdev))
++ 		return ret;
++ 
++ 	dev_err(&pdev->dev, "no start with WED (%d), trying without\n", ret);
+diff --git a/target/linux/airoha/patches-6.18/945-net-airoha-keep-the-WED-operations-for-modules.patch b/target/linux/airoha/patches-6.18/945-net-airoha-keep-the-WED-operations-for-modules.patch
+index 99954d4..5947f3b 100644
+--- a/target/linux/airoha/patches-6.18/945-net-airoha-keep-the-WED-operations-for-modules.patch
++++ b/target/linux/airoha/patches-6.18/945-net-airoha-keep-the-WED-operations-for-modules.patch
+@@ -18,35 +18,27 @@ everything that asks the chip for something by itself. It must wait until that i
+ idle, and keep away from the chip until it starts again. mt76 uses this one only
+ with the macro, too.
+ 
++New operation chip_lost, for a chip that does not answer any more. On the EN7523 a
++chip that is asked and does not answer can stop the bus, and the router with it. A
++driver with this operation promises to leave the chip alone from then on, and mt76
++does not reset the chip while such a driver is attached.
++
++New operation mark, for a trial: a line in the memory that keeps the last panic, for
++a step after which the router may stop. What kmsg_dump() calls is not there for
++modules, so a small function next to the pointer does it. It writes no flash here:
++ramoops is the only one that listens.
++
+ Co-Authored-By: Claude Code <noreply@anthropic.com>
+ ---
+- drivers/net/ethernet/airoha/Kconfig          |  4 ++++
+- drivers/net/ethernet/airoha/Makefile         |  1 +
+- drivers/net/ethernet/airoha/airoha_wed_ops.c | 15 +++++++++++++++
+- include/linux/soc/mediatek/mtk_wed.h         | 16 ++++++++++++++++
+- 4 files changed, 36 insertions(+)
++ drivers/net/ethernet/airoha/airoha_wed_ops.c |   24 ++++++++++++++++++
++ drivers/net/ethernet/airoha/Kconfig          |    4 +++
++ drivers/net/ethernet/airoha/Makefile         |    1 +
++ include/linux/soc/mediatek/mtk_wed.h         |   35 ++++++++++++++++++++++++++
++ 4 files changed, 64 insertions(+)
+ 
+---- a/drivers/net/ethernet/airoha/Kconfig
+-+++ b/drivers/net/ethernet/airoha/Kconfig
+-@@ -32,4 +32,8 @@ config NET_AIROHA_FLOW_STATS
+- 	help
+- 	  Enable Airoha flowtable statistic counters.
+- 
+-+config NET_AIROHA_WED_OPS
+-+	def_bool ARM
+-+	depends on NET_AIROHA=y && !NET_MEDIATEK_SOC_WED
+-+
+- endif #NET_VENDOR_AIROHA
+---- a/drivers/net/ethernet/airoha/Makefile
+-+++ b/drivers/net/ethernet/airoha/Makefile
+-@@ -7,3 +7,4 @@ obj-$(CONFIG_NET_AIROHA) += airoha-eth.o
+- airoha-eth-y := airoha_eth.o airoha_ppe.o
+- airoha-eth-$(CONFIG_DEBUG_FS) += airoha_ppe_debugfs.o
+- obj-$(CONFIG_NET_AIROHA_NPU) += airoha_npu.o
+-+obj-$(CONFIG_NET_AIROHA_WED_OPS) += airoha_wed_ops.o
+ --- /dev/null
+ +++ b/drivers/net/ethernet/airoha/airoha_wed_ops.c
+-@@ -0,0 +1,15 @@
++@@ -0,0 +1,24 @@
+ +// SPDX-License-Identifier: GPL-2.0-only
+ +/*
+ + * Where a module with a WED driver leaves its operations for the WiFi driver.
+@@ -58,13 +50,40 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>
+ + */
+ +
+ +#include <linux/kernel.h>
+++#include <linux/kmsg_dump.h>
+ +#include <linux/soc/mediatek/mtk_wed.h>
+ +
+ +const struct mtk_wed_ops __rcu *mtk_soc_wed_ops;
+ +EXPORT_SYMBOL_GPL(mtk_soc_wed_ops);
+++
+++/* The kernel log goes where it goes after an oops, with "what" as its last line */
+++void airoha_wed_ops_mark(const char *what)
+++{
+++	pr_info("%s\n", what);
+++	kmsg_dump(KMSG_DUMP_OOPS);
+++}
+++EXPORT_SYMBOL_GPL(airoha_wed_ops_mark);
++--- a/drivers/net/ethernet/airoha/Kconfig
+++++ b/drivers/net/ethernet/airoha/Kconfig
++@@ -32,4 +32,8 @@
++ 	help
++ 	  Enable Airoha flowtable statistic counters.
++ 
+++config NET_AIROHA_WED_OPS
+++	def_bool ARM
+++	depends on NET_AIROHA=y && !NET_MEDIATEK_SOC_WED
+++
++ endif #NET_VENDOR_AIROHA
++--- a/drivers/net/ethernet/airoha/Makefile
+++++ b/drivers/net/ethernet/airoha/Makefile
++@@ -7,3 +7,4 @@
++ airoha-eth-y := airoha_eth.o airoha_ppe.o
++ airoha-eth-$(CONFIG_DEBUG_FS) += airoha_ppe_debugfs.o
++ obj-$(CONFIG_NET_AIROHA_NPU) += airoha_npu.o
+++obj-$(CONFIG_NET_AIROHA_WED_OPS) += airoha_wed_ops.o
+ --- a/include/linux/soc/mediatek/mtk_wed.h
+ +++ b/include/linux/soc/mediatek/mtk_wed.h
+-@@ -237,6 +237,16 @@ struct mtk_wed_ops {
++@@ -237,9 +237,28 @@
+  			  bool (*match)(const struct cfg80211_flow_info *info,
+  					bool rx, const void *arg),
+  			  const void *arg, unsigned long *lastused);
+@@ -78,10 +97,22 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>
+ +	 * only after "done".
+ +	 */
+ +	int (*chip_reset)(struct mtk_wed_device *dev, bool done);
+++	/* The chip does not answer any more. First with "stop" false, in any
+++	 * context: from here on the unit does not touch it. Then with "stop":
+++	 * flows, DMA and agents go off, only by registers of the unit. With this
+++	 * operation the WiFi driver does not reset the chip while attached.
+++	 */
+++	void (*chip_lost)(struct mtk_wed_device *dev, bool stop);
+++	/* a trial: "what" and the log into the memory for the last panic */
+++	void (*mark)(struct mtk_wed_device *dev, const char *what);
+  };
+  
+  extern const struct mtk_wed_ops __rcu *mtk_soc_wed_ops;
+-@@ -320,6 +330,10 @@ static inline bool mtk_wed_is_amsdu_supported(struct mtk_wed_device *dev)
+++void airoha_wed_ops_mark(const char *what);
++ 
++ static inline int
++ mtk_wed_device_attach(struct mtk_wed_device *dev)
++@@ -320,6 +339,20 @@
+  	(_dev)->ops->flow_flush(_dev, _wcid, _match, _arg)
+  #define mtk_wed_device_flow_stats(_dev, _wcid, _match, _arg, _lastused) \
+  	(_dev)->ops->flow_stats(_dev, _wcid, _match, _arg, _lastused)
+@@ -89,10 +120,20 @@ Co-Authored-By: Claude Code <noreply@anthropic.com>
+ +	((_dev)->ops->wcid_flush ? (_dev)->ops->wcid_flush(_dev, _wcid) : 0)
+ +#define mtk_wed_device_chip_reset(_dev, _done) \
+ +	((_dev)->ops->chip_reset ? (_dev)->ops->chip_reset(_dev, _done) : 0)
+++#define mtk_wed_device_chip_lost(_dev, _stop) \
+++	do {								\
+++		if ((_dev)->ops->chip_lost)				\
+++			(_dev)->ops->chip_lost(_dev, _stop);		\
+++	} while (0)
+++#define mtk_wed_device_mark(_dev, _what) \
+++	do {								\
+++		if ((_dev)->ops->mark)					\
+++			(_dev)->ops->mark(_dev, _what);			\
+++	} while (0)
+  
+  #else
+  static inline bool mtk_wed_device_active(struct mtk_wed_device *dev)
+-@@ -349,6 +365,8 @@ static inline bool mtk_wed_device_active(struct mtk_wed_device *dev)
++@@ -349,6 +382,8 @@
+  	do { (void)(_match); (void)(_arg); } while (0)
+  #define mtk_wed_device_flow_stats(_dev, _wcid, _match, _arg, _lastused) \
+  	({ (void)(_match); (void)(_arg); (void)(_lastused); -ENODEV; })
+-- 
+2.56.1
+

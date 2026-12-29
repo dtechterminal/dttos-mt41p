@@ -1,0 +1,15 @@
+{
+	"mt41p-slot": {
+		"description": "GX Group MT41P firmware banks: show the state, keep OpenWrt or return to the stock firmware",
+		"read": {
+			"ubus": {
+				"g2425g.slot": [ "status" ]
+			}
+		},
+		"write": {
+			"ubus": {
+				"g2425g.slot": [ "keep", "revert", "keepalive" ]
+			}
+		}
+	}
+}

@@ -1,0 +1,634 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 09:09:49 +0530
+Subject: [PATCH] airoha: en7523: hardware NAT to WiFi stations, off by default
+
+The packet engine can send a connection to a WiFi client without the CPU. This
+is the part of it in the kernel: the entries in its table, and a function that
+takes all connections of a client out again when it leaves. It does nothing
+without a WiFi driver that sets up WED and says which number a client has.
+
+It is off until somebody writes Y to
+/sys/module/airoha_eth/parameters/ppe_wifi. While it is off nobody asks mt76
+which number a client has. Connections by wire get the same entries as before.
+
+The WiFi driver has to call airoha_ppe_wdma_flush() before the number of a
+client is free, and must not give a number that has been in the hardware to
+another client until its rings have been reset. See the text of 941-02.
+
+The layout of the entry is from https://github.com/Sirherobrine23/airoha_kernel
+and is the one of the stock firmware. Tested on the PC only, with
+tests/hwnat-ppe. Not tried on the router.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ...E-entries-for-flows-to-WiFi-stations.patch | 128 +++++
+ ...he-flows-of-a-station-out-of-the-PPE.patch | 461 ++++++++++++++++++
+ 2 files changed, 589 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/941-01-net-airoha-en7523-PPE-entries-for-flows-to-WiFi-stations.patch
+ create mode 100644 target/linux/airoha/patches-6.18/941-02-net-airoha-en7523-take-the-flows-of-a-station-out-of-the-PPE.patch
+
+diff --git a/target/linux/airoha/patches-6.18/941-01-net-airoha-en7523-PPE-entries-for-flows-to-WiFi-stations.patch b/target/linux/airoha/patches-6.18/941-01-net-airoha-en7523-PPE-entries-for-flows-to-WiFi-stations.patch
+new file mode 100644
+index 0000000..87be3e3
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/941-01-net-airoha-en7523-PPE-entries-for-flows-to-WiFi-stations.patch
+@@ -0,0 +1,128 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
++Date: Tue, 27 Oct 2026 21:28:56 -0300
++Subject: [PATCH] net: airoha: en7523: PPE entries for flows to WiFi stations
++
++On the EN7523 WiFi needs no NPU. The PPE sends a flow to port 3 of the packet
++buffer, and the WDMA behind it hands the packets to the WED of the WiFi chip.
++The entry says which of the four rings, and which station and BSS:
++
++  ib2     port 3, queue 2 * WDMA + ring, through the QDMA
++  data    channel 6 + 2 * WDMA + ring
++  etype   station << 6 | BSS
++
++The station has 8 bits and the BSS 6. What does not fit stays in software.
++
++It is off until somebody writes Y to /sys/module/airoha_eth/parameters/ppe_wifi,
++on top of the switch "ppe" for hardware NAT as a whole. While it is off nobody
++asks mt76 for the number of a station, so none gets into the hardware: only
++airoha_ppe_get_wdma_info() does, and it is not called. Netfilter also looks for
++the way to a station, but mac80211 answers that itself (ctx->ieee80211). Flows by
++wire get the same entries as before in any case.
++
++Link: https://github.com/Sirherobrine23/airoha_kernel/commit/036cd18389132744eb5aa4f4d0195695cee1f248
++Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
++[only airoha_foe_entry_set_wdma() of the commit, for the EN7523 alone; the
++"queue" of the path is taken over here as well; bridge flows and flows with a
++VLAN or PPPoE header towards the station are refused; the switch is new]
++[Compared with the machine code of the stock whnat.ko of the GX Group MT41P in
++December 2026, by reading: the same fields. IPv4 has the station at the same
++offset, 0x2e. For IPv6 stock's entries have 64 bytes and ours 80, so the offset
++0x3e is from upstream and the source above. Neither has been tried on the
++router.]
++---
++ drivers/net/ethernet/airoha/airoha_eth.h |  4 +++
++ drivers/net/ethernet/airoha/airoha_ppe.c | 49 ++++++++++++++++++++++++++++++--
++ 2 files changed, 50 insertions(+), 3 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -343,6 +343,10 @@ enum {
++ #define AIROHA_FOE_MAC_WDMA_BAND	BIT(11)
++ #define AIROHA_FOE_MAC_WDMA_WCID	GENMASK(10, 0)
++ 
+++/* EN7523: the station, in the place of the Ethernet type */
+++#define EN7523_FOE_MAC_WDMA_WCID	GENMASK(13, 6)
+++#define EN7523_FOE_MAC_WDMA_BSS		GENMASK(5, 0)
+++
++ struct airoha_foe_mac_info_common {
++ 	u16 vlan1;
++ 	u16 etype;
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -28,6 +28,10 @@ static bool airoha_ppe_wanted;
++ module_param_named(ppe, airoha_ppe_wanted, bool, 0644);
++ MODULE_PARM_DESC(ppe, "EN7523: hardware NAT, off by default");
++ 
+++static bool airoha_ppe_wifi_wanted;
+++module_param_named(ppe_wifi, airoha_ppe_wifi_wanted, bool, 0644);
+++MODULE_PARM_DESC(ppe_wifi, "EN7523: hardware NAT to WiFi too, off by default");
+++
++ static const struct rhashtable_params airoha_flow_table_params = {
++ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
++ 	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
++@@ -479,12 +483,41 @@ static int airoha_ppe_get_wdma_info(struct net_device *dev, const u8 *addr,
++ 		return -EINVAL;
++ 
++ 	info->idx = path->mtk_wdma.wdma_idx;
+++	info->queue = path->mtk_wdma.queue;
++ 	info->bss = path->mtk_wdma.bss;
++ 	info->wcid = path->mtk_wdma.wcid;
++ 
++ 	return 0;
++ }
++ 
+++/* EN7523: port 3 of the packet buffer leads to WiFi. It has a queue for each of
+++ * the four rings of the two WDMAs, and the QDMA a channel for each queue. Flows
+++ * with a VLAN or a PPPoE header towards the station stay in software, nobody
+++ * has looked at those.
+++ */
+++static int airoha_ppe_en7523_set_wdma(const struct airoha_wdma_info *info,
+++				      const struct airoha_flow_data *data,
+++				      int type, u32 *ib2, u32 *qdata)
+++{
+++	u8 ring = info->idx * 2 + info->queue;
+++
+++	if (info->idx > 1 || info->queue > 1 ||
+++	    info->wcid > FIELD_MAX(EN7523_FOE_MAC_WDMA_WCID) ||
+++	    info->bss > FIELD_MAX(EN7523_FOE_MAC_WDMA_BSS))
+++		return -EOPNOTSUPP;
+++
+++	if (type == PPE_PKT_TYPE_BRIDGE || data->vlan.num || data->pppoe.num)
+++		return -EOPNOTSUPP;
+++
+++	*ib2 |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, ring) |
+++		FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, FE_PSE_PORT_GDM3) |
+++		AIROHA_FOE_IB2_PSE_QOS;
+++	*qdata |= FIELD_PREP(AIROHA_FOE_CHANNEL, 6 + ring);
+++
+++	return FIELD_PREP(EN7523_FOE_MAC_WDMA_WCID, info->wcid) |
+++	       FIELD_PREP(EN7523_FOE_MAC_WDMA_BSS, info->bss);
+++}
+++
++ static int airoha_get_dsa_port(struct net_device **dev)
++ {
++ #if IS_ENABLED(CONFIG_NET_DSA)
++@@ -535,9 +568,19 @@ static int airoha_ppe_foe_entry_prepare(struct airoha_eth *eth,
++ 	      0 : FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, 0x1f);
++ 	if (netdev) {
++ 		struct airoha_wdma_info info = {};
++-
++-		if (!airoha_ppe_get_wdma_info(netdev, data->eth.h_dest,
++-					      &info)) {
+++		int err = -EOPNOTSUPP;
+++
+++		if (!airoha_is(eth, en7523) || READ_ONCE(airoha_ppe_wifi_wanted))
+++			err = airoha_ppe_get_wdma_info(netdev, data->eth.h_dest,
+++						       &info);
+++
+++		if (!err && airoha_is(eth, en7523)) {
+++			wlan_etype = airoha_ppe_en7523_set_wdma(&info, data,
+++								type, &val,
+++								&qdata);
+++			if (wlan_etype < 0)
+++				return wlan_etype;
+++		} else if (!err) {
++ 			val |= FIELD_PREP(AIROHA_FOE_IB2_NBQ, info.idx) |
++ 			       FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
++ 					  FE_PSE_PORT_CDM4);
+diff --git a/target/linux/airoha/patches-6.18/941-02-net-airoha-en7523-take-the-flows-of-a-station-out-of-the-PPE.patch b/target/linux/airoha/patches-6.18/941-02-net-airoha-en7523-take-the-flows-of-a-station-out-of-the-PPE.patch
+new file mode 100644
+index 0000000..944c574
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/941-02-net-airoha-en7523-take-the-flows-of-a-station-out-of-the-PPE.patch
+@@ -0,0 +1,461 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 09:00:00 +0530
++Subject: [PATCH] net: airoha: en7523: take the flows of a station out of the PPE
++
++mt76 gives the number of a station that has left to the next one, at once. The
++PPE goes on sending to that number as long as the server goes on sending, since
++the kernel takes the packets for a sign of life. The next client would get the
++packets of the last one.
++
++airoha_ppe_wdma_flush() is for the WiFi driver to call in between. It
++
++- frees the flows to the station, bound or waiting, under the mutex that new
++  flows need and the lock that binding needs. Whatever packet comes then finds
++  nothing to bind.
++- goes through the whole table of the hardware, SRAM and DRAM. An entry can be
++  in use without a flow: the PPE writes the time of the last packet back, and
++  with it the old state.
++- takes the address out of these entries and leaves the port and the station.
++  A PPE that is just reading one then has the old entry or one that fits no
++  packet, but never the old port with station 0.
++- returns 0 only when nothing was found after the PPE had nothing to do for
++  once. It tries ten times and then returns an error.
++
++An entry that a flow has left is not bound again for 0.1 s once there have been
++flows to WiFi. The same half-read entry could otherwise mix two flows. Without
++flows to WiFi this does not change.
++
++The flush cannot call back packets that the PPE has sent on. They wait in the
++packet buffer, the WDMA and the WiFi chip with the number in them, and nothing
++says when the last one is out. So the WiFi driver has to keep the number for the
++same address until those rings have been stopped and reset. The comment at the
++function says so.
++
++Switching "ppe_wifi" off now takes all flows to WiFi out at once.
++
++Tested with KUnit and a made-up PPE only. Not tried on the router: how long it
++takes, and whether bit 31 of the control register shows on this chip that the
++PPE is busy.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ drivers/net/ethernet/airoha/airoha_eth.h  |   7 +
++ drivers/net/ethernet/airoha/airoha_ppe.c  | 256 +++++++++++++++++++++++++++++-
++ include/linux/soc/airoha/airoha_offload.h |   9 ++
++ 3 files changed, 265 insertions(+), 7 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -582,6 +582,8 @@ struct airoha_flow_table_entry {
++ 	struct rhash_head node;
++ 	unsigned long cookie;
++ 
+++	struct hlist_node wdma_node; /* EN7523: flow to a WiFi station */
+++
++ 	/* Must be last --ends in a flexible-array member. */
++ 	struct airoha_foe_entry data;
++ };
++@@ -703,6 +705,11 @@ struct airoha_ppe {
++ 
++ 	/* EN7523: the hardware is set up, there is no NPU to look at */
++ 	bool no_npu_ready;
+++	/* EN7523: flows to WiFi stations, and if there ever were any. Both
+++	 * change under flow_offload_mutex.
+++	 */
+++	struct hlist_head wdma_flows;
+++	bool wdma_used;
++ 	atomic_t keepalive_drops;
++ 
++ 	struct airoha_foe_stats *foe_stats;
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -29,8 +29,7 @@ module_param_named(ppe, airoha_ppe_wanted, bool, 0644);
++ MODULE_PARM_DESC(ppe, "EN7523: hardware NAT, off by default");
++ 
++ static bool airoha_ppe_wifi_wanted;
++-module_param_named(ppe_wifi, airoha_ppe_wifi_wanted, bool, 0644);
++-MODULE_PARM_DESC(ppe_wifi, "EN7523: hardware NAT to WiFi too, off by default");
+++static struct airoha_ppe *airoha_ppe_running; /* under flow_offload_mutex */
++ 
++ static const struct rhashtable_params airoha_flow_table_params = {
++ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
++@@ -518,6 +517,30 @@ static int airoha_ppe_en7523_set_wdma(const struct airoha_wdma_info *info,
++ 	       FIELD_PREP(EN7523_FOE_MAC_WDMA_BSS, info->bss);
++ }
++ 
+++/* EN7523: does this entry send to the station? It does not look at the state */
+++static bool airoha_ppe_foe_to_station(const struct airoha_foe_entry *hwe,
+++				      u8 wdma_idx, u16 wcid)
+++{
+++	u32 ib2;
+++	u16 etype;
+++
+++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) >=
+++	    PPE_PKT_TYPE_IPV6_ROUTE_3T) {
+++		ib2 = hwe->ipv6.ib2;
+++		etype = hwe->ipv6.l2.etype;
+++	} else {
+++		ib2 = hwe->ipv4.ib2;
+++		etype = hwe->ipv4.l2.common.etype;
+++	}
+++
+++	if (FIELD_GET(AIROHA_FOE_IB2_PSE_PORT, ib2) != FE_PSE_PORT_GDM3 ||
+++	    FIELD_GET(AIROHA_FOE_IB2_NBQ, ib2) / 2 != wdma_idx)
+++		return false;
+++
+++	return wcid == AIROHA_PPE_WCID_ALL ||
+++	       wcid == FIELD_GET(EN7523_FOE_MAC_WDMA_WCID, etype);
+++}
+++
++ static int airoha_get_dsa_port(struct net_device **dev)
++ {
++ #if IS_ENABLED(CONFIG_NET_DSA)
++@@ -1096,6 +1119,19 @@ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
++ 	return err;
++ }
++ 
+++/* The PPE may have read the state of this entry before it changed, and the rest
+++ * not yet. If another flow took the entry now, that packet could go to the
+++ * wrong station. So once there are flows to WiFi, nothing is bound to an entry
+++ * in the first 0.1 s after a flow has left it, see airoha_ppe_check_skb().
+++ */
+++static void airoha_ppe_foe_rest(struct airoha_ppe *ppe, u32 sw_idx)
+++{
+++	lockdep_assert_held(&ppe_lock);
+++
+++	if (ppe->wdma_used)
+++		ppe->foe_check_time[sw_idx] = (u16)jiffies;
+++}
+++
++ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
++ 				       struct airoha_flow_table_entry *e)
++ {
++@@ -1107,6 +1143,7 @@ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
++ 		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
++ 					  AIROHA_FOE_STATE_INVALID);
++ 		airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
+++		airoha_ppe_foe_rest(ppe, e->hash);
++ 		e->hash = 0xffff;
++ 	}
++ 	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
++@@ -1568,9 +1605,19 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
++ 	bool commit_done = false;
++ 	struct hlist_node *n;
++ 	u32 index, state;
+++	u16 now, diff;
++ 
++ 	spin_lock_bh(&ppe_lock);
++ 
+++	/* airoha_ppe_check_skb() has looked without the lock. Meanwhile another
+++	 * packet can have come here, or a flow left this entry.
+++	 */
+++	now = (u16)jiffies;
+++	diff = now - ppe->foe_check_time[sw_idx];
+++	if (diff < HZ / 10)
+++		goto unlock;
+++	ppe->foe_check_time[sw_idx] = now;
+++
++ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, sw_idx);
++ 	if (!hwe)
++ 		goto unlock;
++@@ -1775,6 +1822,7 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
++ 	struct airoha_foe_entry hwe;
++ 	int err, i, offload_type;
++ 	u16 addr_type = 0;
+++	bool to_wifi;
++ 
++ 	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
++ 			      airoha_flow_table_params))
++@@ -1960,6 +2008,12 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
++ 	e->cookie = f->cookie;
++ 	memcpy(&e->data, &hwe, sizeof(e->data));
++ 
+++	to_wifi = airoha_is(eth, en7523) &&
+++		  (airoha_ppe_foe_to_station(&hwe, 0, AIROHA_PPE_WCID_ALL) ||
+++		   airoha_ppe_foe_to_station(&hwe, 1, AIROHA_PPE_WCID_ALL));
+++	if (to_wifi)
+++		eth->ppe->wdma_used = true;
+++
++ 	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
++ 	if (err) {
++ 		dev_err(eth->dev, "Failed to commit PPE flow entry (err: %d)\n", err);
++@@ -1973,6 +2027,9 @@ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
++ 		goto remove_foe_entry;
++ 	}
++ 
+++	if (to_wifi)
+++		hlist_add_head(&e->wdma_node, &eth->ppe->wdma_flows);
+++
++ 	return 0;
++ 
++ remove_foe_entry:
++@@ -1983,6 +2040,16 @@ free_entry:
++ 	return err;
++ }
++ 
+++static void airoha_ppe_flow_free(struct airoha_eth *eth,
+++				 struct airoha_flow_table_entry *e)
+++{
+++	airoha_ppe_foe_flow_remove_entry(eth->ppe, e);
+++	rhashtable_remove_fast(&eth->flow_table, &e->node,
+++			       airoha_flow_table_params);
+++	hlist_del_init(&e->wdma_node);
+++	kfree(e);
+++}
+++
++ static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
++ 					   struct flow_cls_offload *f)
++ {
++@@ -1993,14 +2060,183 @@ static int airoha_ppe_flow_offload_destroy(struct airoha_eth *eth,
++ 	if (!e)
++ 		return -ENOENT;
++ 
++-	airoha_ppe_foe_flow_remove_entry(eth->ppe, e);
++-	rhashtable_remove_fast(&eth->flow_table, &e->node,
++-			       airoha_flow_table_params);
++-	kfree(e);
+++	airoha_ppe_flow_free(eth, e);
++ 
++ 	return 0;
++ }
++ 
+++/* Take the entries for a station out of the table of the hardware itself. It
+++ * may have some that no flow knows of: the PPE writes the time of the last
+++ * packet back into an entry, and with it the state from before.
+++ * Returns how many were in use, or an error if the SRAM does not answer.
+++ */
+++static int airoha_ppe_wdma_clear_entries(struct airoha_ppe *ppe, u8 wdma_idx,
+++					 u16 wcid)
+++{
+++	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+++	u32 i, num_entries = airoha_ppe_get_total_num_entries(ppe);
+++	int in_use = 0;
+++
+++	for (i = 0; i < num_entries; i++) {
+++		struct airoha_foe_entry *hwe;
+++		int err = 0;
+++		u32 state;
+++
+++		spin_lock_bh(&ppe_lock);
+++
+++		hwe = airoha_ppe_foe_get_entry_locked(ppe, i);
+++		if (!hwe) {
+++			spin_unlock_bh(&ppe_lock);
+++			return -EIO;
+++		}
+++
+++		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+++		if (state == AIROHA_FOE_STATE_UNBIND ||
+++		    !airoha_ppe_foe_to_station(hwe, wdma_idx, wcid))
+++			goto next;
+++
+++		if (state != AIROHA_FOE_STATE_INVALID)
+++			in_use++;
+++		else if (!hwe->ipv4.orig_tuple.src_ip)
+++			goto next;
+++
+++		/* The PPE may be reading this entry. It must not get the old
+++		 * port together with a new station, 0 for one, so the rest
+++		 * stays as it is. Without the address (the first words of it
+++		 * for IPv6) the entry fits no packet, even if the PPE brings
+++		 * the old state back.
+++		 */
+++		hwe->ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+++		wmb();
+++		memset(&hwe->ipv4.orig_tuple, 0, sizeof(hwe->ipv4.orig_tuple));
+++		wmb();
+++		if (i < sram_num_entries)
+++			err = airoha_ppe_foe_commit_sram_entry(ppe, i);
+++		airoha_ppe_foe_rest(ppe, i);
+++next:
+++		spin_unlock_bh(&ppe_lock);
+++		if (err)
+++			return -EIO;
+++
+++		cond_resched();
+++	}
+++
+++	return in_use;
+++}
+++
+++static int airoha_ppe_wdma_flush_locked(struct airoha_ppe *ppe, u8 wdma_idx,
+++					u16 wcid)
+++{
+++	struct airoha_flow_table_entry *e;
+++	int i, in_use, err = -ETIMEDOUT;
+++	struct hlist_node *n;
+++	u32 val;
+++
+++	lockdep_assert_held(&flow_offload_mutex);
+++
+++	if (!ppe->wdma_used)
+++		return 0;
+++
+++	/* From here on no packet can bind a flow to this station: the waiting
+++	 * ones are gone, and new ones need the mutex.
+++	 */
+++	hlist_for_each_entry_safe(e, n, &ppe->wdma_flows, wdma_node)
+++		if (airoha_ppe_foe_to_station(&e->data, wdma_idx, wcid))
+++			airoha_ppe_flow_free(ppe->eth, e);
+++
+++	/* A packet that the PPE was busy with can bring an entry back. So look
+++	 * again after the PPE has had nothing to do for once.
+++	 */
+++	for (i = 0; i < 10; i++) {
+++		in_use = airoha_ppe_wdma_clear_entries(ppe, wdma_idx, wcid);
+++		if (in_use < 0) {
+++			err = in_use;
+++			break;
+++		}
+++		if (!in_use && i)
+++			return 0;
+++
+++		if (read_poll_timeout(airoha_fe_rr, val,
+++				      !(val & PPE_GLO_CFG_BUSY_MASK), 10,
+++				      20 * USEC_PER_MSEC, false, ppe->eth,
+++				      REG_PPE_GLO_CFG(0)))
+++			break;
+++	}
+++
+++	dev_err(ppe->eth->dev, "PPE may still send to WDMA %u station %u (err: %d)\n",
+++		wdma_idx, wcid, err);
+++
+++	return err;
+++}
+++
+++/**
+++ * airoha_ppe_wdma_flush - take all flows to a WiFi station out of the hardware
+++ * @wdma_idx: the WDMA, 0 or 1
+++ * @wcid: number of the station, AIROHA_PPE_WCID_ALL for all of this WDMA
+++ *
+++ * Call it when the station can no longer be found by ndo_fill_forward_path(),
+++ * and before its number is free. The flows go on in software. The kernel offers
+++ * them again and each time the station is looked up anew. May sleep.
+++ *
+++ * The PPE does not send to this number any more when this returns 0. Packets
+++ * it has sent before may still wait in the packet buffer, the WDMA and the
+++ * WiFi chip with the number of the station in them, and nothing tells when the
+++ * last one is gone. So the caller must not give a number that was ever returned
+++ * by ndo_fill_forward_path() to another station, whatever this returns, until
+++ * the WDMA and the rings of the WiFi chip have been stopped and reset.
+++ *
+++ * Return: 0, or after a few tenths of a second at most an error, if the hardware
+++ * may still use the number.
+++ */
+++int airoha_ppe_wdma_flush(u8 wdma_idx, u16 wcid)
+++{
+++	struct airoha_ppe *ppe;
+++	int err = 0;
+++
+++	if (wdma_idx > 1)
+++		return -EINVAL;
+++
+++	mutex_lock(&flow_offload_mutex);
+++
+++	ppe = airoha_ppe_running;
+++	if (ppe)
+++		err = airoha_is(ppe->eth, en7523) ?
+++		      airoha_ppe_wdma_flush_locked(ppe, wdma_idx, wcid) :
+++		      -EOPNOTSUPP;
+++
+++	mutex_unlock(&flow_offload_mutex);
+++
+++	return err;
+++}
+++EXPORT_SYMBOL_GPL(airoha_ppe_wdma_flush);
+++
+++/* When it is switched off, all flows to WiFi go back to software at once */
+++static int airoha_ppe_wifi_set(const char *val, const struct kernel_param *kp)
+++{
+++	int i, err, ret = 0;
+++
+++	err = param_set_bool(val, kp);
+++	/* also called for the command line, long before there is a PPE */
+++	if (err || airoha_ppe_wifi_wanted || !READ_ONCE(airoha_ppe_running))
+++		return err;
+++
+++	for (i = 0; i < 2; i++) {
+++		err = airoha_ppe_wdma_flush(i, AIROHA_PPE_WCID_ALL);
+++		if (err)
+++			ret = err;
+++	}
+++
+++	return ret;
+++}
+++
+++static const struct kernel_param_ops airoha_ppe_wifi_ops = {
+++	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+++	.set = airoha_ppe_wifi_set,
+++	.get = param_get_bool,
+++};
+++module_param_cb(ppe_wifi, &airoha_ppe_wifi_ops, &airoha_ppe_wifi_wanted, 0644);
+++MODULE_PARM_DESC(ppe_wifi, "EN7523: hardware NAT to WiFi too, off by default");
+++
++ static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
++ 					 struct flow_cls_offload *f)
++ {
++@@ -2270,7 +2506,6 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++ 	if (diff < HZ / 10)
++ 		return;
++ 
++-	ppe->foe_check_time[sw_idx] = now;
++ 	airoha_ppe_foe_insert_entry(ppe, skb, sw_idx, rx_wlan);
++ }
++ 
++@@ -2372,6 +2607,7 @@ int airoha_ppe_init(struct airoha_eth *eth)
++ 	ppe->dev.priv = ppe;
++ 	ppe->eth = eth;
++ 	INIT_HLIST_HEAD(&ppe->pending_flows);
+++	INIT_HLIST_HEAD(&ppe->wdma_flows);
++ 	eth->ppe = ppe;
++ 
++ 	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
++@@ -2436,6 +2672,10 @@ int airoha_ppe_init(struct airoha_eth *eth)
++ 		goto error_l2_flow_table_destroy;
++ 	}
++ 
+++	mutex_lock(&flow_offload_mutex);
+++	WRITE_ONCE(airoha_ppe_running, ppe);
+++	mutex_unlock(&flow_offload_mutex);
+++
++ 	dev_info(eth->dev, "PPE Initialization completed successfully\n");
++ 	return 0;
++ 
++@@ -2453,6 +2693,8 @@ void airoha_ppe_deinit(struct airoha_eth *eth)
++ 
++ 	mutex_lock(&flow_offload_mutex);
++ 
+++	WRITE_ONCE(airoha_ppe_running, NULL);
+++
++ 	/* The PPE writes to the table, which is freed after this */
++ 	if (airoha_is(eth, en7523))
++ 		airoha_fe_clear(eth, REG_PPE_GLO_CFG(0), PPE_GLO_CFG_EN_MASK);
++--- a/include/linux/soc/airoha/airoha_offload.h
+++++ b/include/linux/soc/airoha/airoha_offload.h
++@@ -26,9 +26,13 @@ struct airoha_ppe_dev {
++ 	void *priv;
++ };
++ 
+++/* All stations of a WDMA, for airoha_ppe_wdma_flush() */
+++#define AIROHA_PPE_WCID_ALL	0xffff
+++
++ #if (IS_BUILTIN(CONFIG_NET_AIROHA) || IS_MODULE(CONFIG_NET_AIROHA))
++ struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev);
++ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev);
+++int airoha_ppe_wdma_flush(u8 wdma_idx, u16 wcid);
++ 
++ static inline int airoha_ppe_dev_setup_tc_block_cb(struct airoha_ppe_dev *dev,
++ 						   void *type_data)
++@@ -52,6 +56,11 @@ static inline void airoha_ppe_put_dev(struct airoha_ppe_dev *dev)
++ {
++ }
++ 
+++static inline int airoha_ppe_wdma_flush(u8 wdma_idx, u16 wcid)
+++{
+++	return 0;
+++}
+++
++ static inline int airoha_ppe_dev_setup_tc_block_cb(struct airoha_ppe_dev *dev,
++ 						   void *type_data)
++ {
+-- 
+2.56.1
+

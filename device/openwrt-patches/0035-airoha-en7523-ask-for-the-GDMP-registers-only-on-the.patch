@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Mon, 28 Dec 2026 20:40:31 +0530
+Subject: [PATCH] airoha: en7523: ask for the GDMP registers only on the EN7523
+
+The EN7523 patch for the Ethernet driver asked for a register region that
+no other device tree of this target has, and set the packet buffer to the
+size of the EN7523 on every chip. So the driver could not load on the
+AN7581 and AN7583. Now it does both on the EN7523 only.
+
+Compiled. Not run on an AN7581 or AN7583, and nothing changes on the EN7523.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ...airoha-gdmp-registers-only-on-EN7523.patch | 52 +++++++++++++++++++
+ 1 file changed, 52 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/949-net-airoha-gdmp-registers-only-on-EN7523.patch
+
+diff --git a/target/linux/airoha/patches-6.18/949-net-airoha-gdmp-registers-only-on-EN7523.patch b/target/linux/airoha/patches-6.18/949-net-airoha-gdmp-registers-only-on-EN7523.patch
+new file mode 100644
+index 0000000..5aa2674
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/949-net-airoha-gdmp-registers-only-on-EN7523.patch
+@@ -0,0 +1,52 @@
++Subject: [PATCH] net: airoha: use the GDMP registers only on the EN7523
++
++"net: airoha: Add EN7523 SoC support" asks for the register region "gdmp"
++on every chip. Only the device tree of the EN7523 has it, so on the AN7581
++and AN7583 the driver would not load. It also sets the size of the packet
++buffer (PSE_FQ_CFG) to the value of the EN7523 on every chip.
++
++Do both only on the EN7523. Nothing changes there.
++
++Compiled for ARM. Not run on an AN7581 or AN7583.
++
++---
++ drivers/net/ethernet/airoha/airoha_eth.c |   21 +++++++++++++--------
++ 1 file changed, 13 insertions(+), 8 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.c
+++++ b/drivers/net/ethernet/airoha/airoha_eth.c
++@@ -659,10 +659,12 @@ static int airoha_fe_init(struct airoha_
++ 		      FIELD_PREP(FE_DMA_GLO_L2_SPACE_MASK, airoha_is(eth, en7523) ? 3 : 2) |
++ 		      FE_DMA_GLO_PG_SZ_MASK);
++ 
++-	/* map GDMP sram to fe */
++-	airoha_wr(eth->gdmp_regs, 0x74, 3);
++-	/* set PSE buffer to 0x500 = 0x400(pse itself) + 0x100(GDMP buffer) */
++-	airoha_fe_wr(eth, PSE_FQ_CFG, 0x500);
+++	if (airoha_is(eth, en7523)) {
+++		/* map GDMP sram to fe */
+++		airoha_wr(eth->gdmp_regs, 0x74, 3);
+++		/* set PSE buffer to 0x500 = 0x400(pse itself) + 0x100(GDMP buffer) */
+++		airoha_fe_wr(eth, PSE_FQ_CFG, 0x500);
+++	}
++ 
++ 	if (!airoha_is(eth, en7523))
++ 		reset |= FE_RST_GDM3_MBI_ARB_MASK | FE_RST_GDM4_MBI_ARB_MASK;
++@@ -4471,10 +4473,13 @@ static int airoha_probe(struct platform_
++ 		return dev_err_probe(eth->dev, PTR_ERR(eth->fe_regs),
++ 				     "failed to iomap fe regs\n");
++ 
++-	eth->gdmp_regs = devm_platform_ioremap_resource_byname(pdev, "gdmp");
++-	if (IS_ERR(eth->gdmp_regs))
++-		return dev_err_probe(eth->dev, PTR_ERR(eth->gdmp_regs),
++-				     "failed to iomap gdmp regs\n");
+++	if (airoha_is(eth, en7523)) {
+++		eth->gdmp_regs = devm_platform_ioremap_resource_byname(pdev,
+++								       "gdmp");
+++		if (IS_ERR(eth->gdmp_regs))
+++			return dev_err_probe(eth->dev, PTR_ERR(eth->gdmp_regs),
+++					     "failed to iomap gdmp regs\n");
+++	}
++ 
++ 	eth->rsts[0].id = "fe";
++ 	eth->rsts[1].id = "pdma";
+-- 
+2.56.1
+

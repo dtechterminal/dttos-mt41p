@@ -1,0 +1,10 @@
+#!/bin/sh
+# First boot, once only: uci-defaults run again after every sysupgrade. The
+# marker is the one 82_luci-cortex-setup reads to tell a kept configuration from
+# a new one. DHCP server on, SSH on :22, root without a password until the setup
+# page sets one. WiFi stays off until then, as OpenWrt leaves it: nobody shall
+# get in over an open network.
+[ "$(uci -q get system.@system[0].g2425g_defaults)" = 1 ] && exit 0
+uci set system.@system[0].g2425g_defaults='1'
+uci commit system
+exit 0

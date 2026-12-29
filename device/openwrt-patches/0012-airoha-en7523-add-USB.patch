@@ -1,0 +1,405 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 01:16:06 +0530
+Subject: [PATCH 10/10] airoha: en7523: add USB
+
+The host controller is MediaTek's, as on the AN7581, and its PHY has the
+AN7581's registers with a second USB 2.0 port. Both drivers get a small
+addition, everything is built as modules.
+
+Taken from the stock firmware of the GX Group MT41P: addresses and interrupt
+from its device tree, the register writes from the machine code of its kernel.
+OpenWrt pull request 20104 uses the AN7581 PHY driver as it is for this chip.
+That would calibrate one port only, with the clock of the other, and write
+USB 3.0 settings the stock firmware does not.
+
+Nothing here touches a pin, a reset, or the register that switches the USB 3.0
+lanes to Ethernet. The MT41P gets kmod-usb-xhci-mtk and not kmod-usb3, which
+would also put the PCI part of USB into the kernel image.
+
+Not tried on the router. That the socket always has power is a guess: the
+stock firmware has no pin for it.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ package/kernel/linux/modules/usb.mk           |  17 +-
+ .../linux/airoha/dts/en7523-gxgroup-mt41p.dts |   5 +
+ target/linux/airoha/dts/en7523.dtsi           |  23 +++
+ target/linux/airoha/image/en7523.mk           |   3 +-
+ ...phy-airoha-an7581-usb-add-the-EN7523.patch | 195 ++++++++++++++++++
+ .../951-usb-xhci-mtk-add-the-EN7523.patch     |  65 ++++++
+ 6 files changed, 306 insertions(+), 2 deletions(-)
+ create mode 100644 target/linux/airoha/patches-6.18/950-phy-airoha-an7581-usb-add-the-EN7523.patch
+ create mode 100644 target/linux/airoha/patches-6.18/951-usb-xhci-mtk-add-the-EN7523.patch
+
+diff --git a/package/kernel/linux/modules/usb.mk b/package/kernel/linux/modules/usb.mk
+index 7e76325d0b..929c5da71a 100644
+--- a/package/kernel/linux/modules/usb.mk
++++ b/package/kernel/linux/modules/usb.mk
+@@ -1928,11 +1928,26 @@ endef
+ $(eval $(call KernelPackage,phy-mtk-tphy))
+ 
+ 
++define KernelPackage/phy-airoha-usb
++  TITLE:=Airoha EN7523 USB PHY support
++  HIDDEN:=1
++  KCONFIG:= \
++	CONFIG_GENERIC_PHY=y \
++	CONFIG_PHY_AIROHA_AN7581_USB
++  DEPENDS:=@TARGET_airoha_en7523
++  FILES:=$(LINUX_DIR)/drivers/phy/airoha/phy-an7581-usb.ko
++  AUTOLOAD:=$(call AutoProbe,phy-an7581-usb,1)
++endef
++
++$(eval $(call KernelPackage,phy-airoha-usb))
++
++
+ define KernelPackage/usb-xhci-mtk
+   TITLE:=xHCI support for MediaTek SoCs
+   DEPENDS:= \
+ 	+kmod-usb-xhci-hcd \
+-	+(TARGET_mediatek||TARGET_ramips_mt7621):kmod-phy-mtk-tphy
++	+(TARGET_mediatek||TARGET_ramips_mt7621):kmod-phy-mtk-tphy \
++	+TARGET_airoha_en7523:kmod-phy-airoha-usb
+   KCONFIG:=CONFIG_USB_XHCI_MTK
+   HIDDEN:=1
+   FILES:= \
+diff --git a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+index 1b86ee09b9..ec76b58305 100644
+--- a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
++++ b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+@@ -200,6 +200,11 @@
+ 	};
+ };
+ 
++/* no pin for the power of the socket is known; stock switches none */
++&usb {
++	status = "okay";
++};
++
+ &nand {
+ 	partitions {
+ 		compatible = "fixed-partitions";
+diff --git a/target/linux/airoha/dts/en7523.dtsi b/target/linux/airoha/dts/en7523.dtsi
+index c04cb78a0f..0db4048316 100644
+--- a/target/linux/airoha/dts/en7523.dtsi
++++ b/target/linux/airoha/dts/en7523.dtsi
+@@ -231,6 +231,29 @@
+ 		};
+ 	};
+ 
++	/*
++	 * Registers and interrupt follow the vendor tree. There is no reset on
++	 * purpose: the boot loader writes the chip's impedance values into the
++	 * PHY, if it has any. The USB 3.0 lanes can also carry Ethernet. What selects
++	 * that is in a register the fibre side uses, too: leave it alone, as
++	 * the vendor does.
++	 */
++	usb_phy: usb-phy@1fad0000 {
++		compatible = "airoha,en7523-usb-phy";
++		reg = <0x1fad0000 0x2000>;
++		#phy-cells = <0>;
++	};
++
++	usb: usb@1fab0000 {
++		compatible = "airoha,en7523-xhci", "mediatek,mtk-xhci";
++		reg = <0x1fab0000 0x3e00>,
++		      <0x1fab3e00 0x100>;
++		reg-names = "mac", "ippc";
++		interrupts = <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;
++		phys = <&usb_phy>;
++		status = "disabled";
++	};
++
+ 	/*
+ 	 * Registers and interrupts follow the vendor tree, the node layout
+ 	 * follows Matheus Sampaio Queiroga's work in OpenWrt pull request
+diff --git a/target/linux/airoha/image/en7523.mk b/target/linux/airoha/image/en7523.mk
+index 08db7cff46..33ca4d8636 100644
+--- a/target/linux/airoha/image/en7523.mk
++++ b/target/linux/airoha/image/en7523.mk
+@@ -33,7 +33,8 @@ define Device/gxgroup_mt41p
+   DEVICE_MODEL := MT41P
+   DEVICE_DTS := en7523-gxgroup-mt41p
+   DEVICE_DTS_CONFIG := en7523-sutlej-mt41p
+-  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7916-firmware wpad-basic-mbedtls
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7916-firmware kmod-usb-xhci-mtk \
++	wpad-basic-mbedtls
+   KERNEL := kernel-bin | mt41p-boot-guard | check-size 16777215 | lzma | \
+ 	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
+   KERNEL_INITRAMFS := $$(KERNEL)
+diff --git a/target/linux/airoha/patches-6.18/950-phy-airoha-an7581-usb-add-the-EN7523.patch b/target/linux/airoha/patches-6.18/950-phy-airoha-an7581-usb-add-the-EN7523.patch
+new file mode 100644
+index 0000000000..8441113285
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/950-phy-airoha-an7581-usb-add-the-EN7523.patch
+@@ -0,0 +1,195 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 00:45:00 +0530
++Subject: [PATCH] phy: airoha: an7581-usb: add the EN7523
++
++The registers are those of the AN7581, with two differences: a second USB 2.0
++port 0x1000 higher, and one frequency meter for both, with monitor clock 0 for
++the first port and 1 for the second.
++
++Which registers are written, in which order and with what values comes from
++the machine code of the stock kernel of the GX Group MT41P (its USB driver
++calls itself 7523.4.20210825). It writes nothing to the USB 3.0 part. For
++boards with a 20 MHz crystal it has other USB 3.0 clock settings. Those are
++not in here, the MT41P does not use them.
++---
++ drivers/phy/airoha/Kconfig          |    1 
++ drivers/phy/airoha/phy-an7581-usb.c |   89 +++++++++++++++++++++++++++++------
++ 2 files changed, 75 insertions(+), 15 deletions(-)
++
++--- a/drivers/phy/airoha/Kconfig
+++++ b/drivers/phy/airoha/Kconfig
++@@ -33,6 +33,7 @@
++ 	  Say 'Y' here to add support for Airoha AN7581 USB PHY driver.
++ 	  This driver create the basic PHY instance and provides initialize
++ 	  callback for USB port.
+++	  It supports the USB PHY of the EN7523, too.
++ 
++ config PHY_AIROHA_AN7583_USB
++ 	tristate "Airoha AN7583 USB PHY Driver"
++--- a/drivers/phy/airoha/phy-an7581-usb.c
+++++ b/drivers/phy/airoha/phy-an7581-usb.c
++@@ -118,6 +118,10 @@
++ #define AIROHA_USB_PHY_FREQDET_SLEEP		1000 /* 1ms */
++ #define AIROHA_USB_PHY_FREQDET_TIMEOUT		(AIROHA_USB_PHY_FREQDET_SLEEP * 10)
++ 
+++/* EN7523: two USB 2.0 ports, the registers of the second are 0x1000 higher */
+++#define EN7523_USB_PHY_U2_PORT(n)		((n) * 0x1000)
+++#define EN7523_USB_PHY_U2_PORTS			2
+++
++ struct an7581_usb_phy_instance {
++ 	struct phy *phy;
++ 	u32 type;
++@@ -140,13 +144,15 @@
++ 	struct an7581_usb_phy_instance *phys[AIROHA_PHY_USB_MAX];
++ };
++ 
++-static void an7581_usb_phy_u2_slew_rate_calibration(struct an7581_usb_phy_priv *priv)
+++static void an7581_usb_phy_u2_slew_rate_calibration(struct an7581_usb_phy_priv *priv,
+++						    unsigned int port,
+++						    unsigned int monclk_sel)
++ {
++ 	u32 fm_out = 0;
++ 	u32 srctrl;
++ 
++ 	/* Enable HS TX SR calibration */
++-	regmap_set_bits(priv->regmap, AIROHA_USB_PHY_USBPHYACR5,
+++	regmap_set_bits(priv->regmap, port + AIROHA_USB_PHY_USBPHYACR5,
++ 			AIROHA_USB_PHY_USB20_HSTX_SRCAL_EN);
++ 
++ 	usleep_range(1000, 1500);
++@@ -158,8 +164,7 @@
++ 	/* Select Monitor Clock */
++ 	regmap_update_bits(priv->regmap, AIROHA_USB_PHY_FMCR0,
++ 			   AIROHA_USB_PHY_MONCLK_SEL,
++-			   FIELD_PREP(AIROHA_USB_PHY_MONCLK_SEL,
++-				      priv->monclk_sel));
+++			   FIELD_PREP(AIROHA_USB_PHY_MONCLK_SEL, monclk_sel));
++ 
++ 	/* Set cyclecnt */
++ 	regmap_update_bits(priv->regmap, AIROHA_USB_PHY_FMCR0,
++@@ -185,7 +190,7 @@
++ 			  AIROHA_USB_PHY_FRCK_EN);
++ 
++ 	/* Disable HS TX SR calibration */
++-	regmap_clear_bits(priv->regmap, AIROHA_USB_PHY_USBPHYACR5,
+++	regmap_clear_bits(priv->regmap, port + AIROHA_USB_PHY_USBPHYACR5,
++ 			  AIROHA_USB_PHY_USB20_HSTX_SRCAL_EN);
++ 
++ 	usleep_range(1000, 1500);
++@@ -202,7 +207,7 @@
++ 		dev_dbg(priv->dev, "SR calibration applied: %x\n", srctrl);
++ 	}
++ 
++-	regmap_update_bits(priv->regmap, AIROHA_USB_PHY_USBPHYACR5,
+++	regmap_update_bits(priv->regmap, port + AIROHA_USB_PHY_USBPHYACR5,
++ 			   AIROHA_USB_PHY_USB20_HSTX_SRCTRL,
++ 			   FIELD_PREP(AIROHA_USB_PHY_USB20_HSTX_SRCTRL, srctrl));
++ }
++@@ -230,7 +235,7 @@
++ 	regmap_clear_bits(priv->regmap, AIROHA_USB_PHY_USBPHYACR6,
++ 			  AIROHA_USB_PHY_USB20_BC11_SW_EN);
++ 
++-	an7581_usb_phy_u2_slew_rate_calibration(priv);
+++	an7581_usb_phy_u2_slew_rate_calibration(priv, 0, priv->monclk_sel);
++ 
++ 	regmap_set_bits(priv->regmap, AIROHA_USB_PHY_USBPHYACR6,
++ 			AIROHA_USB_PHY_USB20_BC11_SW_EN);
++@@ -461,6 +466,56 @@
++ 	.owner		= THIS_MODULE,
++ };
++ 
+++/*
+++ * The EN7523 has one frequency meter for both ports. The steps and values are
+++ * those of the vendor driver, which leaves the USB 3.0 part alone. The boot
+++ * loader writes the chip's impedance values into the PHY, if its fuses hold any,
+++ * so do not reset it.
+++ */
+++static int en7523_usb_phy_init(struct phy *phy)
+++{
+++	struct an7581_usb_phy_priv *priv = phy_get_drvdata(phy);
+++	int i;
+++
+++	for (i = 0; i < EN7523_USB_PHY_U2_PORTS; i++) {
+++		regmap_clear_bits(priv->regmap,
+++				  EN7523_USB_PHY_U2_PORT(i) + AIROHA_USB_PHY_USBPHYACR6,
+++				  AIROHA_USB_PHY_USB20_BC11_SW_EN);
+++		usleep_range(1000, 1500);
+++	}
+++
+++	/* only the second port */
+++	regmap_update_bits(priv->regmap,
+++			   EN7523_USB_PHY_U2_PORT(1) + AIROHA_USB_PHY_USBPHYACR4,
+++			   AIROHA_USB_PHY_USB20_FS_CR,
+++			   FIELD_PREP(AIROHA_USB_PHY_USB20_FS_CR, 0x5));
+++
+++	for (i = 0; i < EN7523_USB_PHY_U2_PORTS; i++)
+++		an7581_usb_phy_u2_slew_rate_calibration(priv, EN7523_USB_PHY_U2_PORT(i), i);
+++
+++	return 0;
+++}
+++
+++static const struct phy_ops en7523_usb_phy_ops = {
+++	.init		= en7523_usb_phy_init,
+++	.owner		= THIS_MODULE,
+++};
+++
+++static int en7523_usb_phy_register(struct an7581_usb_phy_priv *priv)
+++{
+++	struct phy_provider *phy_provider;
+++	struct phy *phy;
+++
+++	phy = devm_phy_create(priv->dev, NULL, &en7523_usb_phy_ops);
+++	if (IS_ERR(phy))
+++		return dev_err_probe(priv->dev, PTR_ERR(phy), "failed to create phy\n");
+++
+++	phy_set_drvdata(phy, priv);
+++	phy_provider = devm_of_phy_provider_register(priv->dev, of_phy_simple_xlate);
+++
+++	return PTR_ERR_OR_ZERO(phy_provider);
+++}
+++
++ static const struct regmap_config an7581_usb_phy_regmap_config = {
++ 	.reg_bits = 32,
++ 	.val_bits = 32,
++@@ -482,14 +537,6 @@
++ 
++ 	priv->dev = dev;
++ 
++-	ret = of_property_read_u32(dev->of_node, "airoha,usb2-monitor-clk-sel",
++-				   &priv->monclk_sel);
++-	if (ret)
++-		return dev_err_probe(dev, ret, "Monitor clock selection is mandatory for USB PHY calibration\n");
++-
++-	if (priv->monclk_sel > 3)
++-		return dev_err_probe(dev, -EINVAL, "only 4 Monitor clock are selectable on the SoC\n");
++-
++ 	base = devm_platform_ioremap_resource(pdev, 0);
++ 	if (IS_ERR(base))
++ 		return PTR_ERR(base);
++@@ -500,6 +547,17 @@
++ 
++ 	platform_set_drvdata(pdev, priv);
++ 
+++	if (device_is_compatible(dev, "airoha,en7523-usb-phy"))
+++		return en7523_usb_phy_register(priv);
+++
+++	ret = of_property_read_u32(dev->of_node, "airoha,usb2-monitor-clk-sel",
+++				   &priv->monclk_sel);
+++	if (ret)
+++		return dev_err_probe(dev, ret, "Monitor clock selection is mandatory for USB PHY calibration\n");
+++
+++	if (priv->monclk_sel > 3)
+++		return dev_err_probe(dev, -EINVAL, "only 4 Monitor clock are selectable on the SoC\n");
+++
++ 	for (index = 0; index < AIROHA_PHY_USB_MAX; index++) {
++ 		struct an7581_usb_phy_instance *instance;
++ 		u32 phy_type;
++@@ -540,6 +598,7 @@
++ 
++ static const struct of_device_id airoha_phy_id_table[] = {
++ 	{ .compatible = "airoha,an7581-usb-phy" },
+++	{ .compatible = "airoha,en7523-usb-phy" },
++ 	{ },
++ };
++ MODULE_DEVICE_TABLE(of, airoha_phy_id_table);
+diff --git a/target/linux/airoha/patches-6.18/951-usb-xhci-mtk-add-the-EN7523.patch b/target/linux/airoha/patches-6.18/951-usb-xhci-mtk-add-the-EN7523.patch
+new file mode 100644
+index 0000000000..085d1f3061
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/951-usb-xhci-mtk-add-the-EN7523.patch
+@@ -0,0 +1,65 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 00:45:00 +0530
++Subject: [PATCH] usb: xhci-mtk: add the EN7523
++
++The stock kernel of the GX Group MT41P writes one register of the USB 3.0
++link after every reset of the controller. The EN7528 needs the same value.
++OpenWrt has it there in a patch by Ahmed Naseef
++(target/linux/econet, 915-usb-xhci-mtk-add-en7528-ltssm-quirk.patch).
++---
++ drivers/usb/host/xhci-mtk.c |   21 ++++++++++++++++++++-
++ 1 file changed, 20 insertions(+), 1 deletion(-)
++
++--- a/drivers/usb/host/xhci-mtk.c
+++++ b/drivers/usb/host/xhci-mtk.c
++@@ -80,6 +80,8 @@
++ #define SS_GEN2_EOF_CFG		0x990
++ #define SSG2EOF_OFFSET		0x3c
++ 
+++#define LTSSM_TIMING_PARAMETER5	0x251c
+++
++ #define XSEOF_OFFSET_MASK	GENMASK(11, 0)
++ 
++ /* usb remote wakeup registers in syscon */
++@@ -472,6 +474,20 @@
++ 		xhci->quirks |= XHCI_BROKEN_STREAMS;
++ }
++ 
+++/* EN7523: the vendor sets it too. The reason is from the driver of the EN7528 */
+++static void xhci_mtk_ltssm_quirk(struct xhci_hcd_mtk *mtk)
+++{
+++	u32 value;
+++
+++	if (!mtk->has_ippc ||
+++	    !of_device_is_compatible(mtk->dev->of_node, "airoha,en7523-xhci"))
+++		return;
+++
+++	readl_poll_timeout(&mtk->ippc_regs->ip_pw_sts1, value,
+++			   value & STS1_U3_MAC_RST, 1000, 100000);
+++	writel(0x203e8, mtk->hcd->regs + LTSSM_TIMING_PARAMETER5);
+++}
+++
++ /* called during probe() after chip reset completes */
++ static int xhci_mtk_setup(struct usb_hcd *hcd)
++ {
++@@ -490,8 +506,10 @@
++ 	if (ret)
++ 		return ret;
++ 
++-	if (usb_hcd_is_primary_hcd(hcd))
+++	if (usb_hcd_is_primary_hcd(hcd)) {
+++		xhci_mtk_ltssm_quirk(mtk);
++ 		ret = xhci_mtk_sch_init(mtk);
+++	}
++ 
++ 	return ret;
++ }
++@@ -846,6 +864,7 @@
++ static const struct of_device_id mtk_xhci_of_match[] = {
++ 	{ .compatible = "mediatek,mt8173-xhci"},
++ 	{ .compatible = "mediatek,mt8195-xhci"},
+++	{ .compatible = "airoha,en7523-xhci"},
++ 	{ .compatible = "mediatek,mtk-xhci"},
++ 	{ },
++ };
+-- 
+2.56.1
+

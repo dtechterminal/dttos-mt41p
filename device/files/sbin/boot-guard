@@ -1,0 +1,552 @@
+#!/bin/sh
+# GX Group MT41P: OpenWrt stays only while the router can be reached, else it
+# restarts and the stock firmware comes back.
+#
+# U-Boot starts our bank once and takes the try away before it does. At the
+# next start it goes back to the stock firmware (lib/upgrade/mt41p-bank.sh). The
+# guard in front of the kernel (mt41p-boot-guard.c in the OpenWrt patch) and the
+# watchdog see to a restart when this start hangs. This script does when it runs
+# but cannot be reached, and gives the try back when it can, for SETTLE seconds
+# in a row:
+#
+#   first start of an image: the LAN has its address, the web server and SSH run
+#     (SSH unless it is switched off), and somebody has answered: a device on
+#     the LAN, or the gateway of the WAN, for an update at night with nobody there
+#   later starts: an address and SSH or the web server are enough, so that a
+#     router nobody is connected to does not fall back
+#
+# After LIMIT seconds without that it restarts, into stock. Switching the router
+# off before the try is given back leads there, too.
+#
+# An image can work for a minute and crash later, again and again. After CRASHES
+# crashes in a row the try is not given back, so the next start is stock. A
+# crash is a start whose kernel log is still in memory without the word that it
+# ended on purpose (/etc/init.d/boot-guard), and does not end with a restart, as the
+# stock firmware's does. A power cut clears the log and is not counted, unless it
+# was so short that the memory kept it.
+#
+# While the flash is read-only every start is a trial: no try can be given
+# back, and without "keep" the router restarts after LIMIT seconds.
+#
+# When UBI finds an error it becomes read-only until the next restart. Then the
+# flags stay as they are, and "status" says where the next start leads.
+#
+# When anything on the flash looked odd at the start, UBI writes nothing in that
+# whole start ("held", see the kernel patch 940). It is judged as usual, and stays
+# when it works, with the settings in RAM. U-Boot has already set the flags so that
+# the next start is stock, so nothing has to be written. Only when they do not lead
+# there, or when stock is not whole, UBI is told to write all the same: then the
+# next power cut would do more harm than writing our own volumes can.
+#
+# Whatever the flags were, at the beginning they are set to "the next start is
+# stock". They are that already after a normal start.
+#
+# The watch itself can hang, in a flash that never answers. A second timer, which
+# needs nothing from there, restarts the router then: last_resort().
+#
+# Bank 2 has to be whole for all that. When a check sum in it is wrong, U-Boot
+# stops there, and nothing starts any more. So before the script itself leads
+# there it reads all of bank 2, and goes on with OpenWrt when that is broken.
+#
+# A restart is not a power cut. A chip that nobody resets keeps the state it is
+# in. On 2026-12-27 the flags did lead to stock after a freeze, and stock then
+# hung on the WiFi chip at every start, until the plug was pulled
+# (notes/way-back.md).
+#
+#   boot-guard status
+#   boot-guard keep           OpenWrt stays, without waiting for the check
+#   boot-guard more           LIMIT seconds more from now on, to look around
+#   boot-guard stock [later]  into stock, now or at the next restart
+#   boot-guard write          a held start may write after all: only for a flash that
+#                             is odd for good (notes/way-back.md)
+#   boot-guard state          for programs, as key=value (rpcd mt41p-slot.uc)
+#   boot-guard settled        for scripts: true when a restart leads back to OpenWrt
+#   boot-guard run            the watch, started by /lib/preinit/04_boot_guard
+#   boot-guard bye            this start ends on purpose
+
+LIMIT=${BOOT_GUARD_LIMIT:-600}
+SETTLE=${BOOT_GUARD_SETTLE:-60}
+STEP=${BOOT_GUARD_STEP:-10}
+CRASHES=3
+PROC=${BOOT_GUARD_PROC:-/proc}
+KMSG=${BOOT_GUARD_KMSG:-/dev/kmsg}
+KEEP=${BOOT_GUARD_KEEP:-/tmp/boot-guard.keep}
+# There while a start is on trial (also asked by the watchdog of the hardware NAT).
+# Two process numbers: the watch, and the second timer
+PIDFILE=${BOOT_GUARD_PID:-/tmp/boot-guard.pid}
+# "more": this start ends at that second instead of LIMIT
+MORE=${BOOT_GUARD_MORE:-/tmp/boot-guard.more}
+# What was wrong with bank 2 when it was last read. Not there when it was whole
+BROKEN=${BOOT_GUARD_BROKEN:-/tmp/boot-guard.broken}
+# There when an image that never writes had a start that was not clean
+UNCLEAN=${BOOT_GUARD_UNCLEAN:-/tmp/boot-guard.unclean}
+LASTLOG=/sys/fs/pstore/console-ramoops-0
+BYE="this start ends on purpose"
+
+# Open for as long as this runs. procd empties /dev when it takes over from preinit, and
+# whoever writes to /dev/kmsg just then makes an ordinary file of that name: nobody's
+# words get into the kernel log any more, and the next start is taken for a crash.
+( : >>"$KMSG" ) 2>/dev/null || KMSG=/dev/null
+exec 3>>"$KMSG"
+say() { sed 's/^/<3>boot-guard: /' >&3; }
+# With nothing but the shell itself, for last_resort
+uptime_s() {
+	local t
+
+	read -r t <"$PROC/uptime"
+	echo "${t%%.*}"
+}
+ends_at() {
+	local t=
+
+	{ read -r t <"$MORE"; } 2>/dev/null
+	case "$t" in "" | *[!0-9]*) t=$LIMIT ;; esac
+	echo "$t"
+}
+
+# Restarts the router when the watch does not come to an end. It must never hit
+# a router that is fine:
+#   - The watch ends by LIMIT at the latest. Its restart, with all the waiting in
+#     it, is over two minutes later. This comes three minutes after LIMIT.
+#   - PIDFILE is gone as soon as a start was found good, "keep" or "stock" was
+#     given. A mark for "keep" made by hand counts, too.
+#   - sysupgrade and a restart kill all processes in any order. When the sleep is
+#     killed first, this must end and not go on: so "&&".
+# When somebody kills the watch alone, nobody judges this start any more, and it
+# ends here like every start nobody has confirmed. "status" says so then.
+last_resort() {
+	sleep $((LIMIT + 180)) || return
+	# "more" was given
+	while [ "$(uptime_s)" -lt $(($(ends_at) + 170)) ]; do sleep 60 || return; done
+	[ -e "$PIDFILE" ] && [ ! -e "$KEEP" ] || return
+	# with nothing but the shell itself: any program could hang, too
+	echo "<3>boot-guard: the watch has not come to an end: forced restart" >&3
+	echo b >"$PROC/sysrq-trigger"
+}
+# before anything else is read from the flash
+if [ "$1" = run ]; then
+	echo -1000 >"$PROC/self/oom_score_adj" 2>/dev/null
+	echo $$ >"$PIDFILE"
+	last_resort &
+	echo "$$ $!" >"$PIDFILE"
+fi
+
+# Without this file the start still has to end: then every start is a trial.
+LIB=${BOOT_GUARD_LIB:-/lib/upgrade}/mt41p-bank.sh
+if sh -n "$LIB" 2>/dev/null; then . "$LIB"; else echo "$LIB cannot be read" | say; fi
+
+# Reads all of bank 2, and keeps what is wrong with it for "status" and the web page
+stock_whole() {
+	mt41p_stock_ok read
+	# only 1 says so. Without the library nobody can tell, and that is no reason to stay
+	[ $? = 1 ] || { rm -f "$BROKEN"; return 0; }
+	echo "$MT41P_WHY" >"$BROKEN"
+	return 1
+}
+
+# UBI writes our volumes although this start was not clean
+unlock() { echo 0 >"$MT41P_RO"; } 2>/dev/null
+
+# Where the next start leads. Sets NEXT to the bank, to 0 when U-Boot would stop, to
+# nothing when nobody can tell, and EVER when it starts that bank again and again.
+look_ahead() {
+	set -- $(mt41p_next 2>/dev/null)
+	NEXT=$1 EVER=$2
+}
+
+# the same in words
+next_start() {
+	look_ahead
+	case "$NEXT" in
+	2) echo "The next start is the stock firmware." ;;
+	1)
+		if [ "$EVER" ] && ! command -v fw_setenv >/dev/null; then
+			echo "Every start is OpenWrt, and this image cannot change that."
+		else
+			echo "The next start is OpenWrt. Pull the plug 30 to 60 s after it begins, and the one after it is the stock firmware."
+		fi
+		;;
+	0) echo "Do not restart and do not pull the plug: with these boot flags U-Boot stops at the next start, for good." ;;
+	*) echo "Nobody can tell which firmware starts next: the boot flags cannot be read." ;;
+	esac
+}
+
+# The stock firmware shows the end of our kernel log after the restart, in
+# /sys/fs/pstore/console-ramoops-0. So leave there what is worth knowing.
+report() {
+	echo on >"$PROC/sys/kernel/printk_devkmsg"
+	{
+		uptime
+		ps w | grep -v '\['
+		ip addr
+		cat "$PROC/net/dev" "$PROC/mounts"
+		logread 2>/dev/null | grep -v ' kern\.' | tail -n 150
+	} 2>&1 | while IFS= read -r line; do echo "$line" | say; done
+}
+
+restart() {
+	report
+	case "$NEXT" in
+	2) echo "$1: restarting into the stock firmware" ;;
+	1) echo "$1: restarting, but OpenWrt starts again" ;;
+	*) echo "$1: restarting, nobody can tell into which firmware" ;;
+	esac | say
+	sync
+	reboot
+	sleep 45
+	echo b >"$PROC/sysrq-trigger"
+}
+
+# Ends a start that has not worked out: <why>. But not when there is nothing to go
+# back to.
+give_up() {
+	if [ -s "$BROKEN" ] || { [ "$NEXT" = 2 ] && ! stock_whole; }; then
+		echo "$1. But the stock firmware in bank 2 is not whole: $(cat "$BROKEN"). So OpenWrt goes on" | say
+		# and then a power cut does not lead there either
+		! held || unlock
+		mt41p_writable && mt41p_flags 1 1 "$(mt41p_get mt41p_start)"
+		rm -f "$PIDFILE"
+		return
+	fi
+	restart "$1"
+}
+
+# What tells one image from another: the head of its squashfs, and the end of the
+# kernel's image, where the check sums of its parts are
+image() {
+	local boot size
+
+	boot=$(mt41p_vol boot1)
+	size=$(($(hexdump -v -s 4 -n 4 -e '"0x" 4/1 "%02x"' "$boot")))
+	{
+		head -c 96 "$(mt41p_vol rootfs1)"
+		dd if="$boot" bs=4096 skip=$((size > 65536 ? (size - 65536) / 4096 : 0)) count=17 2>/dev/null
+	} | sha256sum | cut -c1-8
+}
+
+# Sets KNOWN when this image has worked before, and COUNT, its crashes in a row
+look_back() {
+	local mark
+
+	IMAGE=$(image) mark=$(mt41p_get mt41p_start)
+	KNOWN= COUNT=0
+	case "$mark" in "$IMAGE":[0-9]) KNOWN=1 COUNT=${mark#*:} ;; esac
+}
+
+lan_dev() {
+	local dev
+
+	dev=$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)
+	echo "${dev:-br-lan}"
+}
+
+healthy() {
+	if [ "$KNOWN" ]; then
+		ip -4 -o addr show scope global 2>/dev/null | grep -q ' inet ' &&
+			{ pidof dropbear || pidof uhttpd; } >/dev/null
+	else
+		ip -4 -o addr show dev "$(lan_dev)" 2>/dev/null | grep -q ' inet ' &&
+			pidof uhttpd >/dev/null &&
+			{ pidof dropbear >/dev/null || [ "$(uci -q get dropbear.@dropbear[0].enable)" = 0 ]; }
+	fi
+}
+
+# somebody outside answers, so both directions of the network work
+answers() {
+	local ip
+
+	for ip in $(ip -4 neigh show dev "$(lan_dev)" 2>/dev/null | cut -d' ' -f1 | head -n 8) \
+		$(ip -4 route show default 2>/dev/null | sed -n 's/.* via \([0-9.]*\).*/\1/p'); do
+		ping -c 1 -W 1 "$ip" >/dev/null 2>&1
+	done
+	ip -4 neigh show 2>/dev/null | grep -q ' REACHABLE'
+}
+
+# The log in memory can be the stock firmware's, which does not know our word. The
+# kernel's own last line tells a restart there, too
+crashed() {
+	[ -e "$LASTLOG" ] && ! grep -q "$BYE" "$LASTLOG" &&
+		! tail -n 5 "$LASTLOG" | grep -q "reboot: Restarting system"
+}
+
+# this start is good: give the try back, unless the image keeps crashing
+good() {
+	if mt41p_held; then
+		echo "this start works, and OpenWrt stays until the next restart. $(next_start)" | say
+		return
+	fi
+	if [ "$KNOWN" ] && crashed; then COUNT=$((COUNT + 1)); else COUNT=0; fi
+	if [ "$COUNT" -ge "$CRASHES" ] && ! stock_whole; then
+		echo "OpenWrt crashed $COUNT times in a row. But the stock firmware in bank 2 is not whole: $MT41P_WHY" | say
+		COUNT=$((CRASHES - 1))
+	fi
+	if [ "$COUNT" -ge "$CRASHES" ]; then
+		mt41p_flags 1 0 "$IMAGE:0"
+		echo "OpenWrt crashed $COUNT times in a row: the next start is stock, unless 'boot-guard keep' is given" | say
+	elif mt41p_flags 1 1 "$IMAGE:$COUNT"; then
+		echo "this start works: OpenWrt stays" | say
+	else
+		echo "this start works, but the boot flags cannot be written. $(next_start)" | say
+	fi
+}
+
+run_trial() {
+	look_ahead
+	if [ "$NEXT" = 0 ]; then
+		echo "this start does not end by itself. $(next_start)" | say
+		rm -f "$PIDFILE"
+		return
+	fi
+	echo "this start ends after $LIMIT s without 'boot-guard keep'. $(next_start)" | say
+	while [ "$(uptime_s)" -lt "$(ends_at)" ]; do
+		sleep "$STEP"
+		[ ! -e "$KEEP" ] || { rm -f "$PIDFILE"; exit 0; }
+	done
+	give_up "nobody confirmed this start for $(ends_at) s"
+}
+
+# An image that can write the flags, but this start is held
+held() { mt41p_held && command -v fw_setenv >/dev/null; }
+
+# The flags at the beginning of a start: <tries>. Says so only when it had to write
+put_right() {
+	local flags rc
+
+	mt41p_env_mend | say
+	flags=$(mt41p_get active_image)/$(mt41p_get new_image)/$(mt41p_get boot_try)
+	[ "$flags" != "1/1/$1" ] || return 0
+	mt41p_flags 1 "$1" "$(mt41p_get mt41p_start)"
+	rc=$?
+	echo "the boot flags were $flags, now 1/1/$1: $([ $rc = 0 ] && echo done || echo FAILED)" | say
+	return $rc
+}
+
+run() {
+	local ok=0 answered= right=1 try=0
+
+	# the kernel's log does not keep that for ever
+	! dmesg 2>/dev/null | grep -q 'a NOT CLEAN start' || : >"$UNCLEAN"
+	if held; then
+		mt41p_why_not | say
+		look_ahead
+		if [ "$NEXT" != 2 ] || ! stock_whole; then
+			unlock
+			echo "But there would be no way back to stock at the next start: $(cat "$BROKEN" 2>/dev/null || echo "the boot flags do not lead there"). So OpenWrt's own volumes are written all the same" | say
+			# and then a power cut does not lead to a broken bank 2
+			[ ! -s "$BROKEN" ] || try=1
+		fi
+	fi
+	look_back 2>/dev/null
+	# an image nobody knows has to be kept by hand when it cannot keep itself
+	mt41p_writable || { held && [ "$KNOWN" ]; } || { run_trial; return; }
+	if mt41p_writable; then
+		put_right $try || right=
+		look_back
+	fi
+	echo "this start has to work out within $LIMIT s. $(next_start)" | say
+	look_ahead
+	while :; do
+		sleep "$STEP" || sleep 1
+		# one look at the flash can be wrong, and so can one write
+		[ "$KNOWN" ] || look_back
+		[ "$right" ] || ! mt41p_writable || { put_right $try && right=1; }
+		if healthy; then ok=$((ok + STEP)); else ok=0; fi
+		[ "$KNOWN$answered" ] || { answers && answered=1; }
+		if [ "$ok" -ge "$SETTLE" ] && [ "$KNOWN$answered" ]; then
+			good
+			rm -f "$PIDFILE"
+			return
+		fi
+		[ "$(uptime_s)" -lt "$(ends_at)" ] || { give_up "not reachable for $(ends_at) s"; return; }
+	done
+}
+
+# The two in PIDFILE, WATCH and LAST: is the first one there?
+watching() {
+	WATCH= LAST=
+	{ read -r WATCH LAST <"$PIDFILE"; } 2>/dev/null
+	[ -n "$WATCH" ] && kill -0 "$WATCH" 2>/dev/null
+}
+
+# Or was it killed, and only the second timer is left, which judges nothing?
+unwatched() { ! watching && [ ! -e "$KEEP" ] && [ -n "$LAST" ] && kill -0 "$LAST" 2>/dev/null; }
+
+stop_watch() {
+	watching && kill "$WATCH"
+	rm -f "$PIDFILE"
+}
+
+keep() {
+	if mt41p_writable; then
+		stop_watch
+		look_back
+		mt41p_flags 1 1 "$IMAGE:0" || { echo "The boot flags cannot be written. $(next_start)" >&2; return 1; }
+		echo "OpenWrt stays."
+	else
+		: >"$KEEP"
+		stop_watch
+		echo "OpenWrt stays until the next restart."
+	fi
+}
+
+# More time to look around, for a start that would end otherwise
+more() {
+	watching || unwatched || { echo "This start does not end by itself." >&2; return 1; }
+	echo $(($(uptime_s) + LIMIT)) >"$MORE"
+	status
+}
+
+# A held start may write after all
+write() {
+	mt41p_held || { echo "This start is not held: $(mt41p_writable && echo "it can write" || mt41p_why_not)" >&2; return 1; }
+	unlock
+	! mt41p_held || { echo "UBI says no." >&2; return 1; }
+	echo "OpenWrt can write its own volumes again. The settings of this start stay in RAM, and the boot flags are as they were. $(next_start)"
+}
+
+# What follows from a bank 2 that is not whole
+broken() {
+	look_ahead
+	echo "The stock firmware in bank 2 is not whole: $(cat "$BROKEN"). It was read twice, from the flash itself."
+	if [ "$NEXT" = 1 ]; then
+		echo "The next start is OpenWrt. But when that start fails or loses power, U-Boot goes to bank 2, and then nothing may start any more."
+	else
+		echo "Do not restart and do not pull the plug: U-Boot goes there at the next start, and then nothing may start any more."
+	fi
+	[ "$(cat "$MT41P_RO" 2>/dev/null)" = 0 ] || echo "This start cannot write the flash, so it cannot change that."
+	echo "What to do: notes/way-back.md, \"When bank 2 is not whole\"."
+}
+
+stock() {
+	local why
+
+	[ ! -t 2 ] || echo "Reading all of bank 2 first. That takes up to 20 seconds." >&2
+	# U-Boot goes there whoever has set the flags, so also when we do not write them
+	if ! stock_whole; then
+		{ broken; echo "Nothing was changed. Now 'boot-guard keep'."; } >&2
+		return 1
+	fi
+	if mt41p_writable; then
+		stop_watch
+		look_back
+		why="The boot flags could not be written."
+		mt41p_flags 2 -1 "${KNOWN:+$IMAGE:0}"
+	else
+		why=$(mt41p_why_not)
+	fi
+	look_ahead
+	[ "$NEXT" = 2 ] || { echo "$why $(next_start) So it was not restarted." >&2; return 1; }
+	[ "$1" != later ] || { next_start; return 0; }
+	echo "Restarting into the stock firmware. When nothing answers after 5 minutes, pull the plug for half a minute."
+	restart "asked for"
+}
+
+# Reads only. flash: held when UBI writes nothing in this start because it was not
+# clean, error when it has found one and writes nothing any more, ro when this image
+# never writes. flags: rw when we can write the boot flags. next: the bank U-Boot
+# starts next, 0 when it would stop, empty when nobody can tell.
+# ever: 1 when it starts that bank again and again, whatever happens to it.
+# known: 1 when this image has worked before. watch: 1 while this start is
+# still being judged, 2 when the watch was killed and only the second timer is
+# left. remaining: seconds until the router restarts then. stock: 1 when bank 2
+# begins like a stock image and was not found broken. settings: ram when what is
+# changed now is gone at the next start, lost when there are saved ones that this start
+# does not use.
+state() {
+	local left=$(($(ends_at) - $(uptime_s)))
+
+	look_ahead
+	case "$(cat "$MT41P_RO" 2>/dev/null)" in
+	0) echo "flash=rw" ;;
+	2) echo "flash=held" ;;
+	*) if mt41p_error; then echo "flash=error"; else echo "flash=ro"; fi ;;
+	esac
+	if mt41p_writable; then echo "flags=rw"; else echo "flags=ro"; fi
+	echo "next=$NEXT"
+	echo "ever=$([ "$EVER" ] && echo 1 || echo 0)"
+	if mt41p_writable || held; then
+		look_back
+		echo "known=${KNOWN:-0}"
+		echo "crashes=$COUNT"
+	fi
+	if watching; then
+		echo "watch=1"
+		echo "remaining=$((left > 0 ? left : 0))"
+	elif unwatched; then
+		echo "watch=2"
+		echo "remaining=$((left + 180 > 0 ? left + 180 : 0))"
+	else
+		echo "watch=0"
+	fi
+	echo "limit=$LIMIT"
+	if [ ! -s "$BROKEN" ] && mt41p_stock_ok; then echo "stock=1"; else echo "stock=0"; fi
+	if mt41p_lost; then
+		echo "settings=lost"
+	elif [ "$(cat "$MT41P_RO" 2>/dev/null)" = 0 ] && grep -q ' / overlay .*upperdir=/overlay/' /proc/mounts; then
+		echo "settings=saved"
+	else
+		echo "settings=ram"
+	fi
+}
+
+# What else is not as it should be: above all, that nothing is saved
+not_right() {
+	if mt41p_held; then
+		mt41p_why_not
+	elif mt41p_error; then
+		echo "UBI has found an error on the flash (dmesg | grep 'ubi0 error') and writes nothing any more until the next restart: what is changed now is not saved."
+	elif [ -e "$UNCLEAN" ]; then
+		echo "Something on the flash was odd at this start (dmesg | grep 'not clean'). This image writes nothing there anyway. One that can would have held this start."
+	fi
+	if mt41p_lost; then
+		echo "The saved settings are not in use in this start. They are in /overlay/upper, and that could not be laid over the image. Most likely it is full (df /overlay): delete something large below /overlay/upper, then restart. In /etc is a copy of them in RAM: what is changed now is gone at the next start. sysupgrade refuses until then, unless it is to go without the settings."
+	elif mt41p_ram && [ "$(cat "$MT41P_RO")" = 0 ]; then
+		echo "The settings of this start are in RAM: what is changed now is gone at the next one."
+	fi
+}
+
+status() {
+	look_ahead
+	KNOWN=
+	! held || look_back
+	# what can end the router comes first
+	[ ! -s "$BROKEN" ] || broken
+	not_right
+	if unwatched; then
+		echo "The watch is gone, and nobody judges this start. The router restarts $(($(ends_at) + 180)) s after the start, unless 'boot-guard keep' is given: $(uptime_s) s so far. $(next_start)"
+	elif [ -s "$BROKEN" ]; then
+		:
+	elif [ "$KNOWN$NEXT" = 12 ] && watching; then
+		echo "Stock comes back unless this start works out within $(ends_at) s: $(uptime_s) s so far. Then OpenWrt stays until the next restart, and that is stock."
+	elif ! mt41p_writable; then
+		if [ -e "$KEEP" ] || ! watching; then
+			echo "OpenWrt stays until the next restart. $(next_start)"
+		elif [ "$NEXT" = 2 ]; then
+			echo "Stock comes back $(ends_at) s after the start: $(uptime_s) s so far."
+		else
+			echo "The router restarts $(ends_at) s after the start: $(uptime_s) s so far. $(next_start)"
+		fi
+	elif [ "$NEXT$EVER" = 1 ]; then
+		echo "OpenWrt works and stays. If a start fails, stock comes back."
+	elif [ "$NEXT" = 2 ] && watching; then
+		echo "Trial: stock comes back unless this start works out within $(ends_at) s: $(uptime_s) s so far."
+	elif [ "$NEXT" = 2 ]; then
+		echo "The next start is the stock firmware, unless 'boot-guard keep' is given."
+	else
+		next_start
+	fi
+	[ "$NEXT" ]
+}
+
+# A restart now would lead to OpenWrt, and nobody is still judging this start
+settled() {
+	look_ahead
+	[ "$NEXT" = 1 ] && ! watching && ! unwatched
+}
+
+case $1 in
+run | keep | more | write | state | status | settled) "$1" ;;
+stock) stock "$2" ;;
+bye) echo "$BYE" | say ;;
+*) echo "usage: boot-guard status|keep|more|write|settled|stock [later]" >&2; exit 1 ;;
+esac

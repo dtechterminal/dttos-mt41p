@@ -1,0 +1,60 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 00:53:03 +0530
+Subject: [PATCH 10/11] airoha: en7523: send trapped frames to the CPU
+
+The switch keeps frames for link-local addresses (spanning tree, 802.1X,
+LLDP) from the other ports, but does not hand them to the CPU: that has to
+be switched on per chip, and the EN7523 was missing there.
+
+It uses the driver of the EN7581, which needs this, and the stock firmware
+sets the same bits. Not tried on hardware yet.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ...-trapped-frames-to-the-CPU-on-EN7523.patch | 33 +++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/930-05-net-dsa-mt7530-send-trapped-frames-to-the-CPU-on-EN7523.patch
+
+diff --git a/target/linux/airoha/patches-6.18/930-05-net-dsa-mt7530-send-trapped-frames-to-the-CPU-on-EN7523.patch b/target/linux/airoha/patches-6.18/930-05-net-dsa-mt7530-send-trapped-frames-to-the-CPU-on-EN7523.patch
+new file mode 100644
+index 0000000..9182a72
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/930-05-net-dsa-mt7530-send-trapped-frames-to-the-CPU-on-EN7523.patch
+@@ -0,0 +1,33 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 00:50:00 +0530
++Subject: [PATCH] net: dsa: mt7530: send trapped frames to the CPU on EN7523
++
++The switch takes spanning tree, 802.1X, LACP and LLDP frames out of the
++normal path and sends them to the CPU port named in MT753X_MFC. The driver
++names it on the EN7581, where the frames did not arrive without it, and on
++the AN7583, but not on the EN7523.
++
++The stock firmware of an EN7523 router (GX Group MT41P) writes the same
++value, 0x404040e0, when it sets the switch up. Not tried on hardware yet.
++---
++ drivers/net/dsa/mt7530.c | 6 +++---
++ 1 file changed, 3 insertions(+), 3 deletions(-)
++
++--- a/drivers/net/dsa/mt7530.c
+++++ b/drivers/net/dsa/mt7530.c
++@@ -3305,11 +3305,11 @@ mt753x_conduit_state_change(struct dsa_switch *ds,
++ 	/* Set the CPU port to trap frames to for MT7530. Trapped frames will be
++ 	 * forwarded to the numerically smallest CPU port whose conduit
++ 	 * interface is up. On EN7581, trapped BPDUs do not reach the CPU port
++-	 * without this, even with the CPU port bitmap set. AN7583 is set up
++-	 * the same way as EN7581.
+++	 * without this, even with the CPU port bitmap set. AN7583 and EN7523
+++	 * are set up the same way as EN7581.
++ 	 */
++ 	if (priv->id != ID_MT7530 && priv->id != ID_MT7621 &&
++-	    priv->id != ID_EN7528 &&
+++	    priv->id != ID_EN7528 && priv->id != ID_EN7523 &&
++ 	    priv->id != ID_EN7581 && priv->id != ID_AN7583)
++ 		return;
++ 
+-- 
+2.56.1
+

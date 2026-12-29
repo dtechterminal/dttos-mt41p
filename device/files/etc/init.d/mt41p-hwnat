@@ -1,0 +1,104 @@
+#!/bin/sh /etc/rc.common
+# Hardware NAT of the Ethernet driver. Only with "on" in /etc/econet-ppe, the
+# file that the setup page writes. The image has "on" in it, and
+# uci-defaults/96-mt41p-hwnat tells the firewall to use it.
+#
+# When the router hangs with it, it shall come back without it: the mark
+# /etc/econet-ppe.running stays when a run does not end with a shutdown, and
+# the next start then writes "off". A power cut looks different, there is no
+# log of the old kernel in RAM. Only the third in a row counts as a hang.
+# Without the driver for that log nobody knows: that counts as a hang, too.
+# The parent's watchdog restarts the router when it runs but passes no traffic.
+
+START=18
+STOP=10
+USE_PROCD=1
+
+ROOT=${HWNAT_ROOT:-}
+STATE=$ROOT/etc/econet-ppe
+RUNNING=$STATE.running
+CUTS=$STATE.cuts
+LOG=$ROOT/etc/econet-ppe-recovery.log
+CHECKED=$ROOT/var/run/mt41p-hwnat
+PSTORE=$ROOT/sys/fs/pstore
+BACKEND=$ROOT/sys/module/pstore/parameters/backend
+SWITCH=$ROOT/sys/module/airoha_eth/parameters/ppe
+
+give_up() {
+	echo off >"$STATE.new" && mv "$STATE.new" "$STATE"
+	echo "boot: PPE disabled: $1" >>"$LOG"
+	rm -f "$RUNNING" "$CUTS"
+	sync
+	logger -t mt41p-hwnat "$1: hardware NAT is off"
+}
+
+lost_power() {
+	[ "$(cat "$BACKEND" 2>/dev/null)" = ramoops ] &&
+		grep -q ' /sys/fs/pstore pstore ' "$ROOT/proc/mounts" && [ -z "$(ls "$PSTORE")" ]
+}
+
+# How did the last run end? Asked once, at the start of the router.
+last_run_ok() {
+	local n
+
+	[ ! -e "$CHECKED" ] || return 0
+	: >"$CHECKED"
+	[ -e "$RUNNING" ] || return 0
+	if ! lost_power; then
+		give_up "the last run ended in a hang, a crash or a forced restart"
+		return 1
+	fi
+	n=$(cat "$CUTS" 2>/dev/null)
+	# damaged by the power cut? $(( )) would end the script
+	case "$n" in ''|0*|*[!0-9]*) n=0 ;; esac
+	n=$((n + 1))
+	if [ "$n" -ge 3 ]; then
+		give_up "the router lost power $n times in a row"
+		return 1
+	fi
+	echo "$n" >"$CUTS"
+}
+
+allowed() {
+	[ -e "$SWITCH" ] || return 1
+	if [ "$(cat "$STATE")" != on ]; then
+		rm -f "$RUNNING" "$CUTS"
+		return 1
+	fi
+	# What the hardware sends on passes by the queues of SQM. Connections that
+	# are in hardware already go on doing so until the driver has taken them
+	# out, a few seconds after the N.
+	! uci -q show sqm | grep -q "\.enabled='1'" || return 1
+	last_run_ok
+}
+
+start_service() {
+	if ! allowed; then
+		[ ! -e "$SWITCH" ] || echo N >"$SWITCH"
+		return 0
+	fi
+	: >"$RUNNING" || return 1
+	sync
+	echo Y >"$SWITCH"
+
+	procd_open_instance
+	procd_set_param command /usr/sbin/g2425g-ppe-watchdog
+	procd_set_param env PPE_MODULE=/sys/module/airoha_eth
+	procd_set_param respawn 3600 5 0
+	procd_close_instance
+}
+
+# The mark stays: the packet engine itself runs on until the next restart
+stop_service() {
+	[ ! -e "$SWITCH" ] || echo N >"$SWITCH"
+}
+
+service_triggers() {
+	procd_add_reload_trigger sqm
+}
+
+shutdown() {
+	rm -f "$RUNNING" "$CUTS"
+	sync
+	stop
+}

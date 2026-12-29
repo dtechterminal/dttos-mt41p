@@ -1,0 +1,916 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Mon, 28 Dec 2026 03:30:00 +0530
+Subject: [PATCH] airoha: en7523: UBI: a clean start or no writing
+
+Kernel patch 940. On the MT41P the stock firmware, the calibration and U-Boot's
+environment are in the same UBI as ours. UBI writes nothing while it attaches, and
+later only to the volumes the device tree names, and only when the flash looked
+as it should. No volume is named here, so this image writes nothing. The kernel
+log says all the same whether the start was clean.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../linux/airoha/dts/en7523-gxgroup-mt41p.dts |  11 +-
+ ...-mtd-ubi-a-clean-start-or-no-writing.patch | 864 ++++++++++++++++++
+ 2 files changed, 871 insertions(+), 4 deletions(-)
+ create mode 100644 target/linux/airoha/patches-6.18/940-mtd-ubi-a-clean-start-or-no-writing.patch
+
+diff --git a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+index ec76b58..6ee410c 100644
+--- a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
++++ b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+@@ -218,16 +218,19 @@
+ 		};
+ 
+ 		/*
+-		 * Holds both banks of the stock firmware, the U-Boot
+-		 * environment, art and boarddata. Read-only until our
+-		 * firmware has proven itself: UBI moves blocks of any volume
+-		 * by itself as soon as it may write.
++		 * Holds both banks, the U-Boot environment, art and
++		 * boarddata. Read-only, and kernel patch 940 lets UBI past
++		 * that for the volumes named in dttos,ubi-writes. None are.
++		 * Those in dttos,ubi-whole are filled without a gap, so a
++		 * missing block says that the flash was not read right.
+ 		 */
+ 		partition@100000 {
+ 			compatible = "linux,ubi";
+ 			label = "ubi";
+ 			reg = <0x100000 0x1ff00000>;
+ 			read-only;
++			dttos,ubi-whole = "env1", "env2", "boot1", "boot2",
++					  "rootfs1", "rootfs2";
+ 
+ 			volumes {
+ 				ubi-volume-art {
+diff --git a/target/linux/airoha/patches-6.18/940-mtd-ubi-a-clean-start-or-no-writing.patch b/target/linux/airoha/patches-6.18/940-mtd-ubi-a-clean-start-or-no-writing.patch
+new file mode 100644
+index 0000000..97be17d
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/940-mtd-ubi-a-clean-start-or-no-writing.patch
+@@ -0,0 +1,864 @@
++Subject: [PATCH] mtd: ubi: a clean start or no writing, and only our volumes
++
++On the GX Group MT41P one UBI holds both firmware banks, the calibration and
++U-Boot's environment. UBI as it is trusts every single look at the flash: it
++erases what it cannot make sense of, moves blocks of any volume, and mends the
++volume table while it attaches. One page that is read wrong once was enough to
++lose the stock firmware, which is the only way back, or to make U-Boot refuse the
++whole flash. So:
++
++ - Attaching writes nothing. UBI may write only after it, only when the device
++   tree says so, and only when the start was clean: every header read twice and
++   the same, nothing left over, both copies of the volume table there and equal,
++   no block missing in a volume that has no gaps. Else read-only until the next
++   start. ro_mode is 2 then, and "0" written to it lets UBI write all the same.
++ - Only the volumes named in "dttos,ubi-writes" are written. A map says for each
++   block whether it is ours, and every write, erase and bad mark looks there. The
++   partition stays read-only for everybody else in the kernel and outside.
++   No volume is made, removed, renamed or resized.
++ - A block is erased only when its own header says that it belongs to one of these
++   volumes. One without a header is left to the boot loader, which has looked
++   through all of them before us and does so again at the next start.
++ - Nothing is moved: no wear leveling and no scrubbing. The one copy that is left,
++   after a failed write, is compared with a second read.
++ - Sequence numbers go on with a gap after the start, and by 16 from write to
++   write. The boot loader numbers its own few blocks from the newest one it sees.
++   So when it misses our last one, no block gets a number that is there already.
++ - Every write is read back and compared, and a block is empty before it is
++   written. UBI has these checks already, but only as a switch in debugfs. When
++   one of them fails UBI is read-only until the next start.
++---
++--- a/drivers/mtd/ubi/attach.c
+++++ b/drivers/mtd/ubi/attach.c
++@@ -70,6 +70,7 @@
++  */
++ 
++ #include <linux/err.h>
+++#include <linux/of.h>
++ #include <linux/slab.h>
++ #include <linux/crc32.h>
++ #include <linux/math64.h>
++@@ -901,10 +902,11 @@
++ 		pnum);
++ 	ubi_err(ubi, "this may be a non-UBI PEB or a severe VID header corruption which requires manual inspection");
++ 	ubi_dump_vid_hdr(vid_hdr);
+++	/* Not all of it: that pushes everything else out of the kernel's log */
++ 	pr_err("hexdump of PEB %d offset %d, length %d",
++-	       pnum, ubi->leb_start, ubi->leb_size);
+++	       pnum, ubi->leb_start, 128);
++ 	ubi_dbg_print_hex_dump(KERN_DEBUG, "", DUMP_PREFIX_OFFSET, 32, 1,
++-			       ubi->peb_buf, ubi->leb_size, 1);
+++			       ubi->peb_buf, 128, 1);
++ 	err = 1;
++ 
++ out_unlock:
++@@ -934,6 +936,44 @@
++ }
++ 
++ /**
+++ * read_hdr - read one of the two headers of a PEB, and look a second time.
+++ * @ubi: UBI device description object
+++ * @ai: attaching information
+++ * @pnum: the physical eraseblock number
+++ * @vid: read the VID header, else the EC header
+++ *
+++ * One read is not enough to believe that a block is free, or whose it is: a page
+++ * can be read wrong without any error. Returns what the read functions return.
+++ */
+++static int read_hdr(struct ubi_device *ubi, struct ubi_attach_info *ai,
+++		    int pnum, bool vid)
+++{
+++	/* As much as these functions read */
+++	int err, again, tries, len = vid ? ubi->vid_hdr_shift + UBI_VID_HDR_SIZE :
+++					   UBI_EC_HDR_SIZE;
+++	void *buf = vid ? ai->vidb->buffer : ai->ech;
+++	bool same;
+++
+++	for (tries = 0; tries < 3; tries++) {
+++		err = vid ? ubi_io_read_vid_hdr(ubi, pnum, ai->vidb, 0) :
+++			    ubi_io_read_ec_hdr(ubi, pnum, ai->ech, 0);
+++		if (err < 0)
+++			break;
+++		mutex_lock(&ubi->buf_mutex);
+++		again = ubi_io_read(ubi, ubi->peb_buf, pnum,
+++				    vid ? ubi->vid_hdr_aloffset : 0, len);
+++		same = !memcmp(ubi->peb_buf, buf, len);
+++		mutex_unlock(&ubi->buf_mutex);
+++		if (mtd_is_eccerr(again))
+++			ubi_odd(ubi, "PEB %d page %d has an ECC error", pnum, vid);
+++		if (same)
+++			break;
+++		ubi_odd(ubi, "PEB %d page %d reads differently twice", pnum, vid);
+++	}
+++	return err;
+++}
+++
+++/**
++  * scan_peb - scan and process UBI headers of a PEB.
++  * @ubi: UBI device description object
++  * @ai: attaching information
++@@ -966,7 +1006,7 @@
++ 	}
++ 
++ 	if (!ai->eof_found) {
++-		err = ubi_io_read_ec_hdr(ubi, pnum, ech, 0);
+++		err = read_hdr(ubi, ai, pnum, false);
++ 		if (err < 0)
++ 			return err;
++ 
++@@ -1060,7 +1100,7 @@
++ 
++ 	/* OK, we've done with the EC header, let's look at the VID header */
++ 
++-	err = ubi_io_read_vid_hdr(ubi, pnum, vidb, 0);
+++	err = read_hdr(ubi, ai, pnum, true);
++ 	if (err < 0)
++ 		return err;
++ 	switch (err) {
++@@ -1128,13 +1168,12 @@
++ 			return err;
++ 		goto adjust_mean_ec;
++ 	case UBI_IO_FF_BITFLIPS:
++-		err = add_to_list(ai, pnum, UBI_UNKNOWN, UBI_UNKNOWN,
++-				  ec, 1, &ai->erase);
++-		if (err)
++-			return err;
++-		goto adjust_mean_ec;
++ 	case UBI_IO_FF:
++-		if (ec_err || bitflips)
+++		/*
+++		 * Bits that were corrected are no reason to erase it first. All of
+++		 * it is read before it is used, and again what is written there.
+++		 */
+++		if (ec_err)
++ 			err = add_to_list(ai, pnum, UBI_UNKNOWN,
++ 					  UBI_UNKNOWN, ec, 1, &ai->erase);
++ 		else
++@@ -1168,7 +1207,7 @@
++ 		case UBI_COMPAT_RO:
++ 			ubi_msg(ubi, "read-only compatible internal volume %d:%d found, switch to read-only mode",
++ 				vol_id, lnum);
++-			ubi->ro_mode = 1;
+++			ubi->odd++;
++ 			break;
++ 
++ 		case UBI_COMPAT_PRESERVE:
++@@ -1188,8 +1227,8 @@
++ 	}
++ 
++ 	if (ec_err)
++-		ubi_warn(ubi, "valid VID header but corrupted EC header at PEB %d",
++-			 pnum);
+++		ubi_odd(ubi, "valid VID header but corrupted EC header at PEB %d",
+++			pnum);
++ 
++ 	if (ubi_is_fm_vol(vol_id))
++ 		err = add_fastmap(ai, pnum, vidh, ec);
++@@ -1564,6 +1603,48 @@
++ #endif
++ 
++ /**
+++ * look_for_odd - is this what a healthy flash looks like?
+++ * @ubi: UBI device description object
+++ * @ai: attaching information
+++ *
+++ * The boot loader has a UBI of its own. It has been here just before and has
+++ * cleaned up whatever a power cut can leave. So everything found here is a fault
+++ * of the flash, of the boot loader or of our own reading.
+++ */
+++static void look_for_odd(struct ubi_device *ubi, struct ubi_attach_info *ai)
+++{
+++	struct ubi_ainf_volume *av;
+++	struct ubi_ainf_peb *aeb;
+++	struct property *prop;
+++	const char *name;
+++	int i;
+++
+++	list_for_each_entry(aeb, &ai->erase, u.list)
+++		ubi_odd(ubi, "PEB %d is left over or cannot be read (LEB %d:%d)",
+++			aeb->pnum, aeb->vol_id, aeb->lnum);
+++	list_for_each_entry(aeb, &ai->corr, u.list)
+++		ubi_odd(ubi, "PEB %d cannot be read and is not empty",
+++			aeb->pnum);
+++	list_for_each_entry(aeb, &ai->alien, u.list)
+++		ubi_odd(ubi, "PEB %d is of the unknown volume %d",
+++			aeb->pnum, aeb->vol_id);
+++
+++	/* The volumes that are filled from the first block on, without a gap */
+++	of_property_for_each_string(mtd_get_of_node(ubi->mtd),
+++				    "dttos,ubi-whole", prop, name) {
+++		for (i = 0; i < ubi->vtbl_slots; i++)
+++			if (ubi->volumes[i] && !strcmp(ubi->volumes[i]->name, name))
+++				break;
+++		/* Its last update was cut short. That is known, and no riddle */
+++		if (i < ubi->vtbl_slots && ubi->volumes[i]->upd_marker)
+++			continue;
+++		av = i < ubi->vtbl_slots ? ubi_find_av(ai, i) : NULL;
+++		if (!av || av->leb_count <= av->highest_lnum)
+++			ubi_odd(ubi, "a block of the volume %s is missing", name);
+++	}
+++}
+++
+++/**
++  * ubi_attach - attach an MTD device.
++  * @ubi: UBI device descriptor
++  * @force_scan: if set to non-zero attach by scanning
++@@ -1621,6 +1702,15 @@
++ 	if (err)
++ 		goto out_fm;
++ 
+++	look_for_odd(ubi, ai);
+++
+++	/*
+++	 * If the newest block was missed all the same, no other one may get its
+++	 * number: two blocks with the same number make the boot loader refuse
+++	 * the whole flash.
+++	 */
+++	ai->max_sqnum += 1024;
+++
++ 	err = ubi_wl_init(ubi, ai);
++ 	if (err)
++ 		goto out_vtbl;
++--- a/drivers/mtd/ubi/build.c
+++++ b/drivers/mtd/ubi/build.c
++@@ -143,8 +143,24 @@
++ 	__ATTR(bgt_enabled, S_IRUGO, dev_attribute_show, NULL);
++ static struct device_attribute dev_mtd_num =
++ 	__ATTR(mtd_num, S_IRUGO, dev_attribute_show, NULL);
+++
+++/*
+++ * Lets UBI write after a start that was not clean: for a flash that is damaged
+++ * for good, when not writing would do more harm. Only our volumes, as always.
+++ */
+++static ssize_t ro_mode_store(struct device *dev, struct device_attribute *attr,
+++			     const char *buf, size_t count)
+++{
+++	struct ubi_device *ubi = container_of(dev, struct ubi_device, dev);
+++
+++	if (ubi->ro_mode != 2 || !sysfs_streq(buf, "0"))
+++		return -EPERM;
+++	ubi_warn(ubi, "told to write although this start was not clean");
+++	ubi->ro_mode = 0;
+++	return count;
+++}
++ static struct device_attribute dev_ro_mode =
++-	__ATTR(ro_mode, S_IRUGO, dev_attribute_show, NULL);
+++	__ATTR(ro_mode, 0644, dev_attribute_show, ro_mode_store);
++ 
++ /**
++  * ubi_volume_notify - send a volume change notification.
++@@ -410,6 +426,7 @@
++ {
++ 	struct ubi_device *ubi = container_of(dev, struct ubi_device, dev);
++ 
+++	bitmap_free(ubi->ours);
++ 	kfree(ubi);
++ }
++ 
++@@ -750,11 +767,8 @@
++ 
++ 	ubi->leb_size = ubi->peb_size - ubi->leb_start;
++ 
++-	if (!(ubi->mtd->flags & MTD_WRITEABLE)) {
++-		ubi_msg(ubi, "MTD device %d is write-protected, attach in read-only mode",
++-			ubi->mtd->index);
++-		ubi->ro_mode = 1;
++-	}
+++	/* Attaching writes nothing at all, see ubi_attach_mtd_dev() */
+++	ubi->ro_mode = 1;
++ 
++ 	/*
++ 	 * Note, ideally, we have to initialize @ubi->bad_peb_count here. But
++@@ -824,6 +838,29 @@
++ 	return 0;
++ }
++ 
+++#define UBI_WRITES "dttos,ubi-writes"
+++
+++/**
+++ * ubi_ours - may this volume be written?
+++ * @ubi: UBI device description object
+++ * @vol_id: volume ID
+++ *
+++ * The other firmware, the calibration and more of the router's are on this flash,
+++ * too. The device tree names the volumes that are ours. The volume table belongs
+++ * to everybody, and ubi_change_vtbl_record() looks after it.
+++ */
+++bool ubi_ours(const struct ubi_device *ubi, int vol_id)
+++{
+++	const struct ubi_volume *vol = NULL;
+++
+++	if (vol_id == UBI_LAYOUT_VOLUME_ID)
+++		return true;
+++	if (vol_id >= 0 && vol_id < ubi->vtbl_slots)
+++		vol = ubi->volumes[vol_id];
+++	return vol && of_property_match_string(mtd_get_of_node(ubi->mtd),
+++					       UBI_WRITES, vol->name) >= 0;
+++}
+++
++ /**
++  * ubi_attach_mtd_dev - attach an MTD device.
++  * @mtd: MTD device description object
++@@ -986,6 +1023,9 @@
++ 
++ 	ubi_msg(ubi, "attaching mtd%d", mtd->index);
++ 
+++	/* See self_check_write(). device/check-image.sh looks for these words */
+++	ubi_msg(ubi, "every write is read back");
+++
++ 	err = io_init(ubi, max_beb_per1024);
++ 	if (err)
++ 		goto out_free;
++@@ -1050,6 +1090,25 @@
++ 		ubi->avail_pebs, ubi->rsvd_pebs, ubi->beb_rsvd_pebs);
++ 
++ 	/*
+++	 * Until here nothing was written. From here on UBI may, but only when
+++	 * this image is one that may, and when everything on the flash was as it
+++	 * should be. One wrong look at it is enough to make UBI destroy what it
+++	 * did not see.
+++	 */
+++	if (!of_property_present(mtd_get_of_node(mtd), UBI_WRITES))
+++		ubi_msg(ubi, "a %s start, and this image writes nothing here",
+++			ubi->odd ? "NOT CLEAN" : "clean");
+++	else if (ubi->odd)
+++		ubi->ro_mode = 2;
+++	else
+++		ubi->ro_mode = 0;
+++	if (ubi->ro_mode == 2)
+++		ubi_err(ubi, "NOT CLEAN in %d points: nothing is written until the next start",
+++			ubi->odd);
+++	else if (!ubi->ro_mode)
+++		ubi_msg(ubi, "a clean start: our own volumes can be written");
+++
+++	/*
++ 	 * The below lock makes sure we do not race with 'ubi_thread()' which
++ 	 * checks @ubi->thread_enabled. Otherwise we may fail to wake it up.
++ 	 */
++--- a/drivers/mtd/ubi/eba.c
+++++ b/drivers/mtd/ubi/eba.c
++@@ -70,7 +70,13 @@
++ 	unsigned long long sqnum;
++ 
++ 	spin_lock(&ubi->ltree_lock);
++-	sqnum = ubi->global_sqnum++;
+++	/*
+++	 * Not one by one. When the boot loader does not see the block we wrote
+++	 * last, it gives its own few blocks the numbers after the one before. None
+++	 * may be there twice: it would refuse the whole flash.
+++	 */
+++	sqnum = ubi->global_sqnum;
+++	ubi->global_sqnum += 16;
++ 	spin_unlock(&ubi->ltree_lock);
++ 
++ 	return sqnum;
++@@ -838,6 +844,10 @@
++ 		err = ubi_io_read_data(ubi, ubi->peb_buf, pnum, 0, offset);
++ 		if (err && err != UBI_IO_BITFLIPS)
++ 			goto out_unlock;
+++		/* A copy does not rest on one read */
+++		err = ubi_io_same(ubi, ubi->peb_buf, pnum, offset);
+++		if (err)
+++			goto out_unlock;
++ 	}
++ 
++ 	*retry = true;
++--- a/drivers/mtd/ubi/io.c
+++++ b/drivers/mtd/ubi/io.c
++@@ -164,8 +164,10 @@
++ 			 * enabled. A corresponding message will be printed
++ 			 * later, when it is has been scrubbed.
++ 			 */
++-			ubi_msg(ubi, "fixable bit-flip detected at PEB %d",
++-				pnum);
+++			/* It stays like that, so not at every read */
+++			if (printk_ratelimit())
+++				ubi_msg(ubi, "fixable bit-flip detected at PEB %d",
+++					pnum);
++ 			ubi_assert(len == read);
++ 			return UBI_IO_BITFLIPS;
++ 		}
++@@ -215,6 +217,29 @@
++ }
++ 
++ /**
+++ * may_write - the last look before a PEB is written, erased or marked as bad.
+++ * @ubi: UBI device description object
+++ * @pnum: the physical eraseblock number
+++ *
+++ * All of UBI writes through the functions below, whatever it does it for. The
+++ * partition itself is read-only for everybody, and only they get past that, by
+++ * the device it is a part of. So a mistake anywhere else ends here. Returns zero
+++ * or %-EROFS.
+++ */
+++static int may_write(const struct ubi_device *ubi, int pnum)
+++{
+++	if (ubi->ro_mode) {
+++		ubi_err(ubi, "read-only mode");
+++		return -EROFS;
+++	}
+++	if (ubi->ours && test_bit(pnum, ubi->ours))
+++		return 0;
+++	ubi_err(ubi, "PEB %d is not ours, nothing is written any more", pnum);
+++	ubi_ro_mode((struct ubi_device *)ubi);
+++	return -EROFS;
+++}
+++
+++/**
++  * ubi_io_write - write data to a physical eraseblock.
++  * @ubi: UBI device description object
++  * @buf: buffer with the data to write
++@@ -245,10 +270,9 @@
++ 	ubi_assert(offset % ubi->hdrs_min_io_size == 0);
++ 	ubi_assert(len > 0 && len % ubi->hdrs_min_io_size == 0);
++ 
++-	if (ubi->ro_mode) {
++-		ubi_err(ubi, "read-only mode");
++-		return -EROFS;
++-	}
+++	err = may_write(ubi, pnum);
+++	if (err)
+++		return err;
++ 
++ 	err = self_check_not_bad(ubi, pnum);
++ 	if (err)
++@@ -280,7 +304,8 @@
++ 	}
++ 
++ 	addr = (loff_t)pnum * ubi->peb_size + offset;
++-	err = mtd_write(ubi->mtd, addr, len, &written, buf);
+++	err = mtd_write(mtd_get_master(ubi->mtd),
+++			mtd_get_master_ofs(ubi->mtd, addr), len, &written, buf);
++ 	if (err) {
++ 		ubi_err(ubi, "error %d while writing %d bytes to PEB %d:%d, written %zd bytes",
++ 			err, len, pnum, offset, written);
++@@ -324,18 +349,18 @@
++ 	dbg_io("erase PEB %d", pnum);
++ 	ubi_assert(pnum >= 0 && pnum < ubi->peb_count);
++ 
++-	if (ubi->ro_mode) {
++-		ubi_err(ubi, "read-only mode");
++-		return -EROFS;
++-	}
+++	err = may_write(ubi, pnum);
+++	if (err)
+++		return err;
++ 
++ retry:
++ 	memset(&ei, 0, sizeof(struct erase_info));
++ 
++-	ei.addr     = (loff_t)pnum * ubi->peb_size;
+++	ei.addr     = mtd_get_master_ofs(ubi->mtd,
+++					 (loff_t)pnum * ubi->peb_size);
++ 	ei.len      = ubi->peb_size;
++ 
++-	err = mtd_erase(ubi->mtd, &ei);
+++	err = mtd_erase(mtd_get_master(ubi->mtd), &ei);
++ 	if (err) {
++ 		if (retries++ < UBI_IO_RETRIES) {
++ 			ubi_warn(ubi, "error %d while erasing PEB %d, retry",
++@@ -544,10 +569,22 @@
++ 	if (err != 0)
++ 		return err;
++ 
++-	if (ubi->ro_mode) {
++-		ubi_err(ubi, "read-only mode");
++-		return -EROFS;
++-	}
+++	/*
+++	 * Erase only what says itself that it is ours: a wrong look cannot be made
+++	 * good after this. A block without a header that can be read stays as it is.
+++	 * The boot loader looks through all of them at the next start.
+++	 */
+++	err = ubi_io_whose(ubi, pnum);
+++	/* That it cannot be read now is no reason to mark it as bad for good */
+++	if (err == -EIO)
+++		return -ENOENT;
+++	if (err < 0)
+++		return err;
+++	if (!ubi_ours(ubi, err))
+++		clear_bit(pnum, ubi->ours);
+++	err = may_write(ubi, pnum);
+++	if (err)
+++		return err;
++ 
++ 	/*
++ 	 * If the flash is ECC-ed then we have to erase the ECC block before we
++@@ -620,15 +657,15 @@
++ 
++ 	ubi_assert(pnum >= 0 && pnum < ubi->peb_count);
++ 
++-	if (ubi->ro_mode) {
++-		ubi_err(ubi, "read-only mode");
++-		return -EROFS;
++-	}
+++	err = may_write(ubi, pnum);
+++	if (err)
+++		return err;
++ 
++ 	if (!ubi->bad_allowed)
++ 		return 0;
++ 
++-	err = mtd_block_markbad(mtd, (loff_t)pnum * ubi->peb_size);
+++	err = mtd_block_markbad(mtd_get_master(mtd),
+++				mtd_get_master_ofs(mtd, (loff_t)pnum * ubi->peb_size));
++ 	if (err)
++ 		ubi_err(ubi, "cannot mark PEB %d bad, error %d", pnum, err);
++ 	return err;
++@@ -1385,13 +1422,10 @@
++ 	void *buf1;
++ 	loff_t addr = (loff_t)pnum * ubi->peb_size + offset;
++ 
++-	if (!ubi_dbg_chk_io(ubi))
++-		return 0;
++-
++ 	buf1 = __vmalloc(len, GFP_NOFS);
++ 	if (!buf1) {
++ 		ubi_err(ubi, "cannot allocate memory to check writes");
++-		return 0;
+++		return -ENOMEM;
++ 	}
++ 
++ 	err = mtd_read(ubi->mtd, addr, len, &read, buf1);
++@@ -1409,7 +1443,8 @@
++ 		ubi_err(ubi, "self-check failed for PEB %d:%d, len %d",
++ 			pnum, offset, len);
++ 		ubi_msg(ubi, "data differ at position %d", i);
++-		dump_len = max_t(int, 128, len - i);
+++		/* All of it would push the rest out of the kernel's log */
+++		dump_len = min_t(int, 128, len - i);
++ 		ubi_msg(ubi, "hex dump of the original buffer from %d to %d",
++ 			i, i + dump_len);
++ 		print_hex_dump(KERN_DEBUG, "", DUMP_PREFIX_OFFSET, 32, 1,
++@@ -1432,6 +1467,45 @@
++ }
++ 
++ /**
+++ * ubi_io_whose - look again whose a PEB is.
+++ * @ubi: UBI device description object
+++ * @pnum: the physical eraseblock number
+++ *
+++ * Returns the volume ID, or a negative error code when there is no VID header
+++ * that can be read.
+++ */
+++int ubi_io_whose(struct ubi_device *ubi, int pnum)
+++{
+++	struct ubi_vid_io_buf *vidb;
+++	int ret, tries = 0;
+++
+++	vidb = ubi_alloc_vid_buf(ubi, GFP_NOFS);
+++	if (!vidb)
+++		return -ENOMEM;
+++	do {
+++		ret = ubi_io_read_vid_hdr(ubi, pnum, vidb, 0);
+++	} while (ret && ret != UBI_IO_BITFLIPS && ++tries < 3);
+++	if (!ret || ret == UBI_IO_BITFLIPS)
+++		ret = be32_to_cpu(ubi_get_vid_hdr(vidb)->vol_id);
+++	else if (ret > 0)
+++		ret = -ENOENT;
+++	ubi_free_vid_buf(vidb);
+++	return ret;
+++}
+++
+++/**
+++ * ubi_io_same - is this what the beginning of the data area reads as?
+++ * @ubi: UBI device description object
+++ * @buf: what it was read as before
+++ * @pnum: the physical eraseblock number
+++ * @len: how much of it
+++ */
+++int ubi_io_same(struct ubi_device *ubi, const void *buf, int pnum, int len)
+++{
+++	return self_check_write(ubi, buf, pnum, ubi->leb_start, len);
+++}
+++
+++/**
++  * ubi_self_check_all_ff - check that a region of flash is empty.
++  * @ubi: UBI device description object
++  * @pnum: the physical eraseblock number to check
++@@ -1449,13 +1523,10 @@
++ 	void *buf;
++ 	loff_t addr = (loff_t)pnum * ubi->peb_size + offset;
++ 
++-	if (!ubi_dbg_chk_io(ubi))
++-		return 0;
++-
++ 	buf = __vmalloc(len, GFP_NOFS);
++ 	if (!buf) {
++ 		ubi_err(ubi, "cannot allocate memory to check for 0xFFs");
++-		return 0;
+++		return -ENOMEM;
++ 	}
++ 
++ 	err = mtd_read(ubi->mtd, addr, len, &read, buf);
++@@ -1477,6 +1548,7 @@
++ 
++ fail:
++ 	ubi_err(ubi, "self-check failed for PEB %d", pnum);
+++	len = min_t(int, 128, len);
++ 	ubi_msg(ubi, "hex dump of the %d-%d region", offset, offset + len);
++ 	print_hex_dump(KERN_DEBUG, "", DUMP_PREFIX_OFFSET, 32, 1, buf, len, 1);
++ 	err = -EINVAL;
++--- a/drivers/mtd/ubi/kapi.c
+++++ b/drivers/mtd/ubi/kapi.c
++@@ -155,6 +155,17 @@
++ 	if (!vol || vol->is_dead)
++ 		goto out_unlock;
++ 
+++	/*
+++	 * Nobody writes a volume that is not ours, or removes, resizes and
+++	 * renames any. Say so here, where it does no harm: further down it would
+++	 * end in read-only mode. Also when nothing may be written now because this
+++	 * start was not clean: that can be lifted while the volume is still open.
+++	 */
+++	err = -EPERM;
+++	if (ubi->ro_mode != 1 && mode != UBI_READONLY &&
+++	    (mode != UBI_READWRITE || !ubi_ours(ubi, vol_id)))
+++		goto out_unlock;
+++
++ 	err = -EBUSY;
++ 	switch (mode) {
++ 	case UBI_READONLY:
++--- a/drivers/mtd/ubi/ubi.h
+++++ b/drivers/mtd/ubi/ubi.h
++@@ -529,7 +529,10 @@
++  * @max_erroneous: maximum allowed amount of erroneous physical eraseblocks
++  * @min_io_size: minimal input/output unit size of the underlying MTD device
++  * @hdrs_min_io_size: minimal I/O unit size used for VID and EC headers
++- * @ro_mode: if the UBI device is in read-only mode
+++ * @ro_mode: if the UBI device is in read-only mode: 1, or 2 when nothing is
+++ *           written only because this start was not clean
+++ * @odd: what was not as it should be when the device was attached
+++ * @ours: a bit for every physical eraseblock that may be written and erased
++  * @leb_size: logical eraseblock size
++  * @leb_start: starting offset of logical eraseblocks within physical
++  *             eraseblocks
++@@ -636,6 +639,8 @@
++ 	int min_io_size;
++ 	int hdrs_min_io_size;
++ 	int ro_mode;
+++	int odd;
+++	unsigned long *ours;
++ 	int leb_size;
++ 	int leb_start;
++ 	int ec_hdr_alsize;
++@@ -927,6 +932,8 @@
++ int ubi_io_sync_erase(struct ubi_device *ubi, int pnum, int *torture);
++ int ubi_io_is_bad(const struct ubi_device *ubi, int pnum);
++ int ubi_io_mark_bad(const struct ubi_device *ubi, int pnum);
+++int ubi_io_whose(struct ubi_device *ubi, int pnum);
+++int ubi_io_same(struct ubi_device *ubi, const void *buf, int pnum, int len);
++ int ubi_io_read_ec_hdr(struct ubi_device *ubi, int pnum,
++ 		       struct ubi_ec_hdr *ec_hdr, int verbose);
++ int ubi_io_write_ec_hdr(struct ubi_device *ubi, int pnum,
++@@ -937,6 +944,7 @@
++ 			 struct ubi_vid_io_buf *vidb);
++ 
++ /* build.c */
+++bool ubi_ours(const struct ubi_device *ubi, int vol_id);
++ int ubi_attach_mtd_dev(struct mtd_info *mtd, int ubi_num,
++ 		       int vid_hdr_offset, int max_beb_per1024,
++ 		       bool disable_fm, bool need_resv_pool);
++@@ -1152,6 +1160,15 @@
++ }
++ 
++ /*
+++ * Something is not as a healthy flash looks when we attach it. Then nothing is
+++ * written until the next start, see ubi_attach_mtd_dev().
+++ */
+++#define ubi_odd(ubi, fmt, ...) do {					\
+++	if ((ubi)->odd++ < 16)						\
+++		ubi_err(ubi, "not clean: " fmt, ##__VA_ARGS__);		\
+++} while (0)
+++
+++/*
++  * This function is equivalent to 'ubi_io_read()', but @offset is relative to
++  * the beginning of the logical eraseblock, not to the beginning of the
++  * physical eraseblock.
++--- a/drivers/mtd/ubi/vtbl.c
+++++ b/drivers/mtd/ubi/vtbl.c
++@@ -92,9 +92,25 @@
++ {
++ 	int err;
++ 	uint32_t crc;
+++	struct ubi_vtbl_record rec;
++ 
++ 	ubi_assert(idx >= 0 && idx < ubi->vtbl_slots);
++ 
+++	/*
+++	 * Only the mark of an update may change, and only that of our volumes.
+++	 * Nothing of ours makes, removes, renames or resizes a volume.
+++	 */
+++	rec = ubi->vtbl[idx];
+++	if (vtbl_rec) {
+++		rec.upd_marker = vtbl_rec->upd_marker;
+++		rec.crc = vtbl_rec->crc;
+++	}
+++	if (!vtbl_rec || !ubi_ours(ubi, idx) ||
+++	    memcmp(&rec, vtbl_rec, sizeof(rec))) {
+++		ubi_err(ubi, "volume %d stays as it is in the volume table", idx);
+++		return -EPERM;
+++	}
+++
++ 	if (!vtbl_rec)
++ 		vtbl_rec = &empty_vtbl_record;
++ 	else {
++@@ -123,6 +139,10 @@
++ {
++ 	struct ubi_rename_entry *re;
++ 
+++	/* No volume gets another name here, see ubi_change_vtbl_record() */
+++	if (!list_empty(rename_list))
+++		return -EPERM;
+++
++ 	list_for_each_entry(re, rename_list, list) {
++ 		uint32_t crc;
++ 		struct ubi_volume *vol = re->desc->vol;
++@@ -419,6 +439,9 @@
++ 			aeb->scrub = 1;
++ 		else if (err)
++ 			goto out_free;
+++		if (mtd_is_eccerr(err))
+++			ubi_odd(ubi, "volume table copy #%d has an ECC error",
+++				aeb->lnum + 1);
++ 	}
++ 
++ 	err = -EINVAL;
++@@ -433,13 +456,9 @@
++ 		if (leb[1])
++ 			leb_corrupted[1] = memcmp(leb[0], leb[1],
++ 						  ubi->vtbl_size);
++-		if (leb_corrupted[1]) {
++-			ubi_warn(ubi, "volume table copy #2 is corrupted");
++-			err = create_vtbl(ubi, ai, 1, leb[0]);
++-			if (err)
++-				goto out_free;
++-			ubi_msg(ubi, "volume table was restored");
++-		}
+++		/* Nothing is written now. One copy is enough to read */
+++		if (leb_corrupted[1])
+++			ubi_odd(ubi, "volume table copy #2 is not like #1");
++ 
++ 		/* Both LEB 1 and LEB 2 are OK and consistent */
++ 		vfree(leb[1]);
++@@ -457,11 +476,7 @@
++ 			goto out_free;
++ 		}
++ 
++-		ubi_warn(ubi, "volume table copy #1 is corrupted");
++-		err = create_vtbl(ubi, ai, 0, leb[1]);
++-		if (err)
++-			goto out_free;
++-		ubi_msg(ubi, "volume table was restored");
+++		ubi_odd(ubi, "volume table copy #1 is corrupted");
++ 
++ 		vfree(leb[0]);
++ 		return leb[1];
++--- a/drivers/mtd/ubi/wl.c
+++++ b/drivers/mtd/ubi/wl.c
++@@ -1033,6 +1033,14 @@
++ 	int err = 0;
++ 	struct ubi_work *wrk;
++ 
+++	/*
+++	 * Nothing is moved from one block to another. A move rests on what it
+++	 * reads, and erases the only good copy. The blocks on this flash were
+++	 * erased three times at most, and UBI levels from 4096 on. New data still
+++	 * goes to the blocks that were used least.
+++	 */
+++	return 0;
+++
++ 	spin_lock(&ubi->wl_lock);
++ 	if (ubi->wl_scheduled)
++ 		/* Wear-leveling is already in the work queue */
++@@ -1147,6 +1155,14 @@
++ 
++ 	ubi_err(ubi, "failed to erase PEB %d, error %d", pnum, err);
++ 
+++	if (err == -ENOENT) {
+++		/* Nobody can tell whose it is. It is not used any more */
+++		spin_lock(&ubi->wl_lock);
+++		wl_entry_destroy(ubi, e);
+++		spin_unlock(&ubi->wl_lock);
+++		return 0;
+++	}
+++
++ 	if (err == -EINTR || err == -ENOMEM || err == -EAGAIN ||
++ 	    err == -EBUSY) {
++ 		int err1;
++@@ -1375,6 +1391,9 @@
++ {
++ 	struct ubi_wl_entry *e;
++ 
+++	/* Nothing is moved, see ensure_wear_leveling() */
+++	return 0;
+++
++ 	ubi_msg(ubi, "schedule PEB %d for scrubbing", pnum);
++ 
++ retry:
++@@ -1825,10 +1844,21 @@
++ 		INIT_LIST_HEAD(&ubi->pq[i]);
++ 	ubi->pq_head = 0;
++ 
+++	ubi->ours = bitmap_zalloc(ubi->peb_count, GFP_KERNEL);
+++	if (!ubi->ours)
+++		goto out_free;
+++
++ 	ubi->free_count = 0;
++ 	list_for_each_entry_safe(aeb, tmp, &ai->erase, u.list) {
++ 		cond_resched();
++ 
+++		/* Whatever it is, it is not ours, and stays as it is */
+++		if (!ubi_ours(ubi, aeb->vol_id)) {
+++			found_pebs++;
+++			continue;
+++		}
+++		set_bit(aeb->pnum, ubi->ours);
+++
++ 		err = erase_aeb(ubi, aeb, false);
++ 		if (err)
++ 			goto out_free;
++@@ -1870,6 +1900,8 @@
++ 			e->pnum = aeb->pnum;
++ 			e->ec = aeb->ec;
++ 			ubi->lookuptbl[e->pnum] = e;
+++			if (ubi_ours(ubi, av->vol_id))
+++				set_bit(e->pnum, ubi->ours);
++ 
++ 			if (!aeb->scrub) {
++ 				dbg_wl("add PEB %d EC %d to the used tree",
++@@ -1927,7 +1959,9 @@
++ 
++ 	dbg_wl("found %i PEBs", found_pebs);
++ 
++-	ubi_assert(ubi->good_peb_count == found_pebs);
+++	/* The corrupted and the alien ones are left alone */
+++	ubi_assert(ubi->good_peb_count == found_pebs + ai->corr_peb_count +
+++		   ai->alien_peb_count);
++ 
++ 	reserved_pebs = WL_RESERVED_PEBS;
++ 	ubi_fastmap_init(ubi, &reserved_pebs);
++@@ -2171,9 +2205,22 @@
++ 				    ubi->peb_size - ubi->vid_hdr_aloffset);
++ 	if (err) {
++ 		ubi_err(ubi, "new PEB %d does not contain all 0xFF bytes", e->pnum);
++-		return err;
+++		/*
+++		 * It belongs to a volume after all, so the start was not as clean
+++		 * as it looked, and nothing more is written.
+++		 */
+++		if (ubi_io_whose(ubi, e->pnum) >= 0) {
+++			ubi_ro_mode(ubi);
+++			return -EROFS;
+++		}
+++		/* Else it stays as it is, and counts as used from now on */
+++		up_read(&ubi->fm_eba_sem);
+++		goto retry;
++ 	}
++ 
+++	/* It looked free at the start, and all of it is empty: now it is ours */
+++	set_bit(e->pnum, ubi->ours);
+++
++ 	return e->pnum;
++ }
++ #else

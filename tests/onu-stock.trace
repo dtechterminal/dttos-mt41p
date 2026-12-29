@@ -1,0 +1,177 @@
+# Stock of the GX Group MT41P, chip EN7523: a registration on a GPON, on paper.
+# Register writes recorded while the stock driver ran in an emulator on a PC, with
+# made-up numbers. It contains no code of the firmware.
+# Each write as "register = value & known bits". A bit that is not known kept
+# or got back what was there (checked). Two exceptions: the key is random, and in
+# MAC+084 stock sets only bit 0 and writes leftovers in the others.
+# MAC+35c comes from the hardware. The step that depends on it is here once for
+# each value, always after the first Ranging_Time. In that step our driver does
+# NOT do the same: notes/internet-over-fibre.md, step 5.
+# Made by tests/onu-stock.py.
+== start of the connection: only the laser's pin and its group
+GPIO 16 high
+group "pon" on
+group "pon" on
+GPIO 16 low
+GPIO 16 low
+and then, in a thread:
+GPIO 16 high
+== MAC reset: stop
+MAC+160 = 00000101 & 00000101
+FE+1524 = 00000000 & ffffffff
+FE+1528 = 00000000 & 0000ffff
+FE+140c = 00000000 & ffffffff
+MAC+160 = 01010101 & 01010101
+SCU+834 = 80000000 & 80000000
+PHY+108 = 08000000 & 08000004
+PHY+108 = 00000000 & 00000004
+SCU+834 = 00000000 & 80000000
+MAC+160 = 01010101 & 01010101
+FE+1524 = 00000000 & ffffffff
+FE+1528 = 00000000 & 0000ffff
+FE+140c = 00000000 & ffffffff
+MAC+160 = 01010101 & 01010101
+== MAC reset: run
+MAC+160 = 01010000 & 01010101
+FE+1528 = 00000003 & 0000ffff
+MAC+160 = 00000000 & 01010101
+MAC+228 = ffffffff & ffffffff
+MAC+22c = ffffffff & ffffffff
+== MAC set-up
+SCU+070 = 00000000 & 000000ff
+MAC+008 = ffffffff & ffffffff
+MAC+00c = f7ff89fd & ffffffff
+MAC+37c = 00000000 & 08000000
+MAC+368 = 80000000 & 80000000
+MAC+368 = 00000000 & 80000000
+MAC+380 = 00000007 & 00000007
+MAC+368 = 00000000 & 80000001
+MAC+21c = 00000000 & 00000100
+MAC+20c = 0000001a & 0000ffff
+MAC+200 = 00000000 & 04000000
+MAC+004 = 000000d4 & 000000ff
+MAC+3a8 = ffffffff & ffffffff
+MAC+3a4 = 40000000 & 40000000
+MAC+0e4 = 0000000a & 000000ff
+MAC+0ac = 00000577 & 0000ffff
+MAC+208 = 00000d00 & 0000ff00
+MAC+264 = 27100000 & ffff0000
+MAC+268 = f8000000 & f8000000
+MAC+268 = f8000002 & ffffffff
+== frame engine: every channel off
+FE+1524 = 00000000 & ffffffff
+FE+1528 = 00000000 & 0000ffff
+FE+140c = 00000000 & ffffffff
+== frame engine: receive
+FE+1528 = 00000003 & 0000ffff
+== no Alloc-ID
+MAC+020 = 00ff00ff & ffffffff
+MAC+024 = 00ff00ff & ffffffff
+MAC+028 = 00ff00ff & ffffffff
+MAC+02c = 00ff00ff & ffffffff
+MAC+030 = 00ff00ff & ffffffff
+MAC+034 = 00ff00ff & ffffffff
+MAC+038 = 00ff00ff & ffffffff
+MAC+03c = 00ff00ff & ffffffff
+== serial number
+MAC+0b0 = 01020304 & ffffffff
+MAC+0b4 = 05060708 & ffffffff
+== state O1
+MAC+0bc = 00000001 & 00000007
+== state O2
+PHY+408 = 00000000 & 0007ffff
+PHY+433c = 00000000 & 000000ff
+MAC+0bc = 00000002 & 00000007
+== Upstream_Overhead
+GPIO 16 low
+PHY+400 = aa000014 & ffffffff
+PHY+404 = aaab5983 & ffffffff
+MAC+094 = 00000014 & 000000ff
+MAC+098 = 00000000 & 0000ffff
+MAC+0a4 = 80000000 & 8000ffff
+PHY+408 = 00040000 & 0007ffff
+MAC+0bc = 00000003 & 00000007
+== Extended_Burst_Length 70, 25
+PHY+408 = 00051946 & 0007ffff
+MAC+09c = 01001946 & 0100ffff
+== Assign_ONU-ID 5
+PHY+408 = 00051946 & 0007ffff
+MAC+0bc = 00000004 & 00000007
+MAC+000 = 00008005 & 000080ff
+QDMA+1028 = 20000000 & 20000000
+QDMA+10d0 = 00040000 & 07ff0000
+QDMA+10d0 = 000400e0 & 07ff07ff
+== Ranging_Time 0x12345 (breaks off after these)
+MAC+0a8 = 00012340 & ffffffff
+PHY+433c = 00000005 & 000000ff
+MAC+004 = 000100d4 & 000100ff
+PHY+408 = 00071946 & 0007ffff
+MAC+360 = 00000100 & 00000100
+MAC+360 = 00000101 & 00000101
+MAC+0bc = 00000005 & 00000007
+PHY+234 = 00000008 & ffffffff
+MAC+160 = 00000000 & 01010111
+== Ranging_Time 0x1234c when MAC+35c reads 0
+MAC+0a8 = 00012338 & ffffffff
+PHY+433c = 00000004 & 000000ff
+== Ranging_Time 0x1234c when MAC+35c reads 1
+MAC+0a8 = 00012338 & ffffffff
+PHY+433c = 00000004 & 000000ff
+== Ranging_Time 0x1234c when MAC+35c reads 2
+MAC+0a8 = 00012338 & ffffffff
+PHY+433c = 00000004 & 000000ff
+== Ranging_Time 0x1234c when MAC+35c reads 3
+MAC+0a8 = 00012378 & ffffffff
+PHY+433c = 00000004 & 000000ff
+== Configure_Port-ID 5
+MAC+048 = 00010005 & 00010fff
+FE+1524 = 00000001 & ffffffff
+QDMA+0a0 = 00000000 & ffffffff
+QDMA+1030 = 00000000 & 00000001
+MAC+040 = 80010005 & ffffffff
+MAC+084 = 00000001 & 00000001
+MAC+054: 9 words to the OLT
+== Encrypted_Port-ID 5
+MAC+040 = 80030005 & ffffffff
+MAC+054: 9 words to the OLT
+== Assign_Alloc-ID 0x101
+MAC+180 = 00f000ff & ffffffff
+MAC+180 = 00f100ff & ffffffff
+MAC+180 = 00f200ff & ffffffff
+MAC+180 = 00f300ff & ffffffff
+MAC+180 = 00f400ff & ffffffff
+MAC+180 = 00f500ff & ffffffff
+MAC+180 = 00f600ff & ffffffff
+MAC+180 = 00f700ff & ffffffff
+MAC+180 = 00f800ff & ffffffff
+MAC+180 = 00f900ff & ffffffff
+MAC+180 = 00fa00ff & ffffffff
+MAC+180 = 00fb00ff & ffffffff
+MAC+180 = 00fc00ff & ffffffff
+MAC+180 = 00fd00ff & ffffffff
+MAC+180 = 00fe00ff & ffffffff
+MAC+180 = 00ff00ff & ffffffff
+MAC+020 = 810100ff & ffffffff
+FE+1524 = 00000003 & ffffffff
+QDMA+0a0 = 00000000 & ffffffff
+MAC+054: 9 words to the OLT
+== a T-CONT for 0x101
+MAC+020 = 00ff00ff & ffffffff
+MAC+020 = 810100ff & ffffffff
+FE+1524 = 00000003 & ffffffff
+QDMA+0a0 = 00000000 & ffffffff
+== GEM port 0x123 on it
+MAC+040 = 80010123 & ffffffff
+== buffer limits
+QDMA+1028 = 20000000 & 20000000
+QDMA+10d0 = 002000e0 & 07ff07ff
+QDMA+10d0 = 0020005e & 07ff07ff
+== Request_Key
+MAC+074 = 00000000 & 00000000
+MAC+078 = 00000000 & 00000000
+MAC+07c = 00000000 & 00000000
+MAC+080 = 00000000 & 00000000
+MAC+054: 18 words to the OLT
+== Key_Switching_Time
+MAC+060 = 00123456 & 3fffffff
+MAC+054: 9 words to the OLT

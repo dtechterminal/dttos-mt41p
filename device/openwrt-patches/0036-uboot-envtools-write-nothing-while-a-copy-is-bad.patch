@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Mon, 28 Dec 2026 03:30:00 +0530
+Subject: [PATCH] uboot-envtools: write nothing while a copy cannot be read
+
+fw_setenv saves values that are built in when it reads both copies wrong once, and
+the older copy when it reads the newer one wrong.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ package/boot/uboot-tools/Makefile             |  2 +-
+ ...-nothing-while-a-copy-cannot-be-read.patch | 44 +++++++++++++++++++
+ 2 files changed, 45 insertions(+), 1 deletion(-)
+ create mode 100644 package/boot/uboot-tools/patches/100-env-write-nothing-while-a-copy-cannot-be-read.patch
+
+diff --git a/package/boot/uboot-tools/Makefile b/package/boot/uboot-tools/Makefile
+index 01ce571..365073f 100644
+--- a/package/boot/uboot-tools/Makefile
++++ b/package/boot/uboot-tools/Makefile
+@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
+ 
+ PKG_DISTNAME:=u-boot
+ PKG_VERSION:=2026.10
+-PKG_RELEASE:=10
++PKG_RELEASE:=11
+ 
+ PKG_SOURCE:=$(PKG_DISTNAME)-$(PKG_VERSION).tar.bz2
+ PKG_SOURCE_URL:= \
+diff --git a/package/boot/uboot-tools/patches/100-env-write-nothing-while-a-copy-cannot-be-read.patch b/package/boot/uboot-tools/patches/100-env-write-nothing-while-a-copy-cannot-be-read.patch
+new file mode 100644
+index 0000000..0d8ee01
+--- /dev/null
++++ b/package/boot/uboot-tools/patches/100-env-write-nothing-while-a-copy-cannot-be-read.patch
+@@ -0,0 +1,44 @@
++Subject: [PATCH] tools: env: write nothing while a copy cannot be read
++
++fw_setenv reads both copies once. When one does not have its check sum it takes
++the other one, however old that is, and when both do not it takes values that are
++built in, and saves them. One bit that is read wrong in each copy, only once, was
++enough to lose U-Boot's whole environment. Reading goes on as before.
++
++Whoever knows that a copy is damaged can write the good one over it
++(device/files/lib/upgrade/mt41p-bank.sh on the GX Group MT41P).
++---
++--- a/tools/env/fw_env.c
+++++ b/tools/env/fw_env.c
++@@ -508,8 +508,22 @@
++ 	return rc;
++ }
++ 
+++/*
+++ * One of the two copies did not have its check sum when it was read. It may be all
+++ * right and be read wrong: then the older copy would be written over the newer
+++ * one, and the built-in values over both when both are read wrong.
+++ */
+++static int one_is_bad;
+++
++ int fw_env_flush(struct env_opts *opts)
++ {
+++	if (one_is_bad) {
+++		fprintf(stderr,
+++			"Error: a copy of the environment cannot be read, nothing is written\n");
+++		errno = EIO;
+++		return -1;
+++	}
+++
++ 	if (!opts)
++ 		opts = &default_opts;
++ 
++@@ -1506,6 +1520,8 @@
++ 		    !crc0_ok || !crc1_ok)
++ 			environment.dirty = 1;
++ 
+++		one_is_bad = !crc0_ok || !crc1_ok;
+++
++ 		if (crc0_ok && !crc1_ok) {
++ 			dev_current = 0;
++ 		} else if (!crc0_ok && crc1_ok) {

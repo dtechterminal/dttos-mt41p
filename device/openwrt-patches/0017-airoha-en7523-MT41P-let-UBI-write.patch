@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Mon, 28 Dec 2026 03:30:00 +0530
+Subject: [PATCH] airoha: en7523: MT41P: let UBI write our volumes
+
+sysupgrade, the settings and the boot flags need it. The partitions stay
+read-only for everybody else.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ target/linux/airoha/dts/en7523-gxgroup-mt41p.dts | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+index 6ee410c..3f444f2 100644
+--- a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
++++ b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+@@ -220,7 +220,7 @@
+ 		/*
+ 		 * Holds both banks, the U-Boot environment, art and
+ 		 * boarddata. Read-only, and kernel patch 940 lets UBI past
+-		 * that for the volumes named in dttos,ubi-writes. None are.
++		 * that for the volumes named in dttos,ubi-writes: ours.
+ 		 * Those in dttos,ubi-whole are filled without a gap, so a
+ 		 * missing block says that the flash was not read right.
+ 		 */
+@@ -231,6 +231,8 @@
+ 			read-only;
+ 			dttos,ubi-whole = "env1", "env2", "boot1", "boot2",
+ 					  "rootfs1", "rootfs2";
++			dttos,ubi-writes = "env1", "env2", "boot1",
++					   "rootfs1", "rootfs_data";
+ 
+ 			volumes {
+ 				ubi-volume-art {

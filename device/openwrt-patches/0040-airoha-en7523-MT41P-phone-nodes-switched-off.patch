@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Mon, 28 Dec 2026 19:27:30 +0530
+Subject: [PATCH] airoha: en7523: MT41P: phone nodes, switched off
+
+Describe the phone socket: the PCM block, the serial transport on its pins,
+the PEF31001 line chip and its settings. All nodes are disabled and their
+drivers are in no image, so the router works as before. The test modules
+switch them on by hand.
+
+No node names a pin or a pin group. Two of the chip's PCM pin groups would
+take GPIO 16, the pin that holds the laser off.
+
+A file of its own, so that it does not get in the way of other patches.
+
+Never run on the router.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ .../dts/en7523-gxgroup-mt41p-phone.dtsi       | 71 +++++++++++++++++++
+ .../linux/airoha/dts/en7523-gxgroup-mt41p.dts |  1 +
+ 2 files changed, 72 insertions(+)
+ create mode 100644 target/linux/airoha/dts/en7523-gxgroup-mt41p-phone.dtsi
+
+diff --git a/target/linux/airoha/dts/en7523-gxgroup-mt41p-phone.dtsi b/target/linux/airoha/dts/en7523-gxgroup-mt41p-phone.dtsi
+new file mode 100644
+index 0000000..f122e63
+--- /dev/null
++++ b/target/linux/airoha/dts/en7523-gxgroup-mt41p-phone.dtsi
+@@ -0,0 +1,71 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/*
++ * GX Group MT41P: the phone socket. A MaxLinear PEF31001 line chip behind the
++ * PCM block, controlled over the same pins ("CSI").
++ *
++ * Every node is switched off and no driver for them is in the image: nothing
++ * uses this unless somebody loads the test modules by hand, see notes/phone.md
++ * in the MT41P's repository.
++ *
++ * There is no pin group and no GPIO here on purpose. The chip's pin groups
++ * "pcm2" and "pcm_spi" take GPIO 16 away from the hog that holds the fibre's
++ * laser off. The transport driver sets the two bits that the stock firmware
++ * sets: "pcm1" (GPIO 24-27) and the reset pad (GPIO 14).
++ */
++/ {
++	phone_pcm: pcm@1fbd0000 {
++		compatible = "airoha,en7523-pcm";
++		reg = <0x1fbd0000 0x1000>;
++		reg-names = "pcm";
++		interrupts = <GIC_SPI 27 IRQ_TYPE_LEVEL_HIGH>;
++		resets = <&scu EN7523_PCM1_RST>;
++		reset-names = "pcm";
++		/* what stock writes */
++		airoha,pcm-interface-control = <0x00051306>;
++		/* one line */
++		airoha,dma-channel-mask = <0x01>;
++		status = "disabled";
++	};
++
++	spi@1fbd1000 {
++		compatible = "airoha,en7523-csi-spi";
++		reg = <0x1fbd1000 0x1000>, <0x1fb00000 0x1000>;
++		reg-names = "isi", "sys";
++		airoha,chip-scu = <&scu>;
++		/* the three that stock pulses, in its order */
++		resets = <&scu EN7523_PCM_SPIWP_RST>,
++			 <&scu EN7523_PCM1_ZSI_ISI_RST>,
++			 <&scu EN7523_PCM2_ZSI_ISI_RST>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		status = "disabled";
++
++		phone_chip: slic@0 {
++			compatible = "maxlinear,pef31001", "maxlinear,pef32001";
++			reg = <0>;
++			spi-max-frequency = <2000000>;
++			spi-cpol;
++			spi-cpha;
++		};
++	};
++
++	dxs-fxs {
++		compatible = "airoha,en75xx-dxs-fxs";
++		maxlinear,slic = <&phone_chip>;
++		airoha,pcm = <&phone_pcm>;
++		airoha,pcm-channels = <0>;
++		airoha,bringup-mode = "identify";
++		/* both from this board's own stock firmware, never another one's */
++		firmware-name = "airoha-voice/DXS_FW.bin";
++		maxlinear,bbd-firmware = "airoha-voice/DXS_BBD_IB12.bin";
++		/* the converter for the line voltage: a wrong name here can destroy it */
++		maxlinear,dcdc-topology = "IB12";
++		/* edges and offsets as stock; the clock is the Nokia G-2425G's */
++		clock-frequency = <4096000>;
++		maxlinear,pcm-tx-edge = <0>;
++		maxlinear,pcm-rx-edge = <1>;
++		maxlinear,pcm-tx-offset = <7>;
++		maxlinear,pcm-rx-offset = <1>;
++		status = "disabled";
++	};
++};
+diff --git a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+index 7173cdc..272dc90 100644
+--- a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
++++ b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+@@ -8,6 +8,7 @@
+ #include <dt-bindings/input/input.h>
+ #include <dt-bindings/leds/common.h>
+ #include "en7523.dtsi"
++#include "en7523-gxgroup-mt41p-phone.dtsi"
+ 
+ / {
+ 	model = "GX Group MT41P";

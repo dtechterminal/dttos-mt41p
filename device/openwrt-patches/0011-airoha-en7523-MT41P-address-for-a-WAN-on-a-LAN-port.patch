@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 00:53:03 +0530
+Subject: [PATCH 11/11] airoha: en7523: MT41P: address for a WAN on a LAN port
+
+The board has no WAN port of its own, but any LAN port can be made one. It
+then had the same address as the LAN bridge. Give the ports the next
+address, the one the stock firmware uses for its WAN.
+
+As a default of the port, not as a setting: no sections for the ports in
+/etc/config/network, and an address the user sets wins. A bridge takes the
+address of its first port, so a LAN bridge that shall keep the address on
+the label needs it in its settings.
+
+Checked with netifd on a PC, not on the router yet.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../linux/airoha/en7523/base-files/etc/board.d/02_network | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/target/linux/airoha/en7523/base-files/etc/board.d/02_network b/target/linux/airoha/en7523/base-files/etc/board.d/02_network
+index 34fd83b..2aa5e97 100755
+--- a/target/linux/airoha/en7523/base-files/etc/board.d/02_network
++++ b/target/linux/airoha/en7523/base-files/etc/board.d/02_network
+@@ -19,14 +19,18 @@ en7523_setup_interfaces()
+ en7523_setup_macs()
+ {
+ 	local board="$1"
+-	local base
++	local base port
+ 
+ 	case "$board" in
+ 	gxgroup,mt41p)
+ 		# 3: set by lib/preinit/10_fix_eth_mac.sh, not made up by the driver
+ 		[ "$(cat /sys/class/net/eth0/addr_assign_type)" = 3 ] || return
+ 		base=$(cat /sys/class/net/eth0/address)
+-		ucidef_set_interface_macaddr "lan" "$base"
++		# For a port that carries the WAN, as the stock firmware does it.
++		# In the LAN bridge only the address of the bridge counts.
++		for port in lan1 lan2 lan3 lan4; do
++			ucidef_set_network_device_mac $port "$(macaddr_add "$base" 1)"
++		done
+ 		ucidef_set_label_macaddr "$base"
+ 		;;
+ 	esac
+-- 
+2.56.1
+

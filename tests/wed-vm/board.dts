@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+/*
+ * For tests/wed-vm.sh: QEMU's "virt" machine that says it is an MT41P, with both
+ * processors and the interrupt controller of the router (GICv3).
+ */
+/dts-v1/;
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	compatible = "gxgroup,mt41p", "linux,dummy-virt";
+	interrupt-parent = <&gic>;
+
+	chosen {
+		bootargs = "console=ttyS0,115200 rdinit=/init panic=5";
+		linux,initrd-start = <0x51000000>;
+		linux,initrd-end = <INITRD_END>;
+	};
+
+	memory@40200000 {
+		device_type = "memory";
+		reg = <0x40200000 0x1fe00000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		ramoops@5ff80000 {
+			compatible = "ramoops";
+			reg = <0x5ff80000 0x80000>;
+			no-map;
+			record-size = <0x20000>;
+			console-size = <0x20000>;
+			pmsg-size = <0x1000>;
+			ecc-size = <16>;
+		};
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		cpu@0 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a7";
+			reg = <0>;
+			enable-method = "psci";
+		};
+
+		cpu@1 {
+			device_type = "cpu";
+			compatible = "arm,cortex-a7";
+			reg = <1>;
+			enable-method = "psci";
+		};
+	};
+
+	psci {
+		compatible = "arm,psci-1.0", "arm,psci-0.2";
+		method = "hvc";
+	};
+
+	timer {
+		compatible = "arm,armv7-timer";
+		interrupts = <1 13 4>, <1 14 4>, <1 11 4>, <1 10 4>;
+		always-on;
+	};
+
+	gic: interrupt-controller@8000000 {
+		compatible = "arm,gic-v3";
+		reg = <0x08000000 0x10000>, <0x080a0000 0xf60000>;
+		interrupt-controller;
+		#interrupt-cells = <3>;
+	};
+
+	serial@3eff1000 {
+		compatible = "ns16550a";
+		reg = <0x3eff1000 8>;
+		clock-frequency = <1843200>;
+	};
+
+	/* the clock of the machine, for test-line.c */
+	line@9010000 {
+		compatible = "test,line";
+		reg = <0x09010000 0x1000>;
+		interrupts = <0 2 4>;
+	};
+
+	/* No driver takes this node: the WED driver loads and finds no packet engine */
+	eth: ethernet@1fb50000 {
+		compatible = "test,no-ethernet";
+		reg = <0x1fb50000 0x2600>;
+	};
+
+	wed@1fa03000 {
+		compatible = "airoha,en7523-wed";
+		reg = <0x1fa03000 0xb00>, <0x1fa06400 0x400>;
+		reg-names = "wed", "wdma";
+		interrupts = <0 68 4>, <0 72 4>, <0 73 4>, <0 74 4>;
+		airoha,eth = <&eth>;
+	};
+};

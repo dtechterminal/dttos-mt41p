@@ -1,0 +1,645 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sat, 26 Dec 2026 23:09:42 +0530
+Subject: [PATCH 6/9] airoha: en7523: add GX Group MT41P
+
+EN7523, 512 MB RAM, 512 MB SPI NAND, MT7916 WiFi, four LAN ports, GPON,
+one phone port, USB. Sold as Moksha T41 PRO.
+
+The image is a FIT for the boot volume and a squashfs for the rootfs
+volume of one bank. The whole flash is read-only for now: it holds the
+stock firmware in the other bank, the U-Boot environment and the
+calibration. Settings are lost at every restart.
+
+GPIO 16 is held high, which keeps the fibre transmitter off. Fibre, phone
+and USB are not supported.
+
+Written from a dump of the stock firmware. Started on the router 2026-12-26.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../linux/airoha/dts/en7523-gxgroup-mt41p.dts | 244 ++++++++++++++++++
+ .../en7523/base-files/etc/board.d/02_network  |  41 +++
+ .../etc/hotplug.d/ieee80211/11_fix_wifi_mac   |  17 ++
+ .../base-files/lib/preinit/10_fix_eth_mac.sh  |  23 ++
+ target/linux/airoha/image/en7523.mk           |  36 +++
+ target/linux/airoha/image/mt41p-boot-guard.c  | 210 +++++++++++++++
+ 6 files changed, 571 insertions(+)
+ create mode 100644 target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+ create mode 100755 target/linux/airoha/en7523/base-files/etc/board.d/02_network
+ create mode 100644 target/linux/airoha/en7523/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
+ create mode 100644 target/linux/airoha/en7523/base-files/lib/preinit/10_fix_eth_mac.sh
+ create mode 100644 target/linux/airoha/image/mt41p-boot-guard.c
+
+diff --git a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+new file mode 100644
+index 0000000000..1b86ee09b9
+--- /dev/null
++++ b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+@@ -0,0 +1,244 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++/dts-v1/;
++
++/* ARM trusted firmware occupies 0x80000000..0x8003ffff */
++/memreserve/ 0x80000000 0x40000;
++
++#include <dt-bindings/gpio/gpio.h>
++#include <dt-bindings/input/input.h>
++#include <dt-bindings/leds/common.h>
++#include "en7523.dtsi"
++
++/ {
++	model = "GX Group MT41P";
++	compatible = "gxgroup,mt41p", "airoha,en7523";
++
++	aliases {
++		serial0 = &uart1;
++		led-boot = &led_amber;
++		led-failsafe = &led_red;
++		led-running = &led_red;
++		led-upgrade = &led_amber;
++	};
++
++	chosen {
++		/* the watchdog runs from the boot guard on: 60 s for procd to take it */
++		bootargs = "console=ttyS0,115200 earlycon watchdog.open_timeout=60";
++		stdout-path = "serial0:115200n8";
++		linux,usable-memory-range = <0x80200000 0x1fe00000>;
++	};
++
++	memory@80000000 {
++		device_type = "memory";
++		reg = <0x80000000 0x20000000>;
++	};
++
++	/*
++	 * U-Boot has a table of 8 areas for this and its own. It refuses to
++	 * start with all of en7523.dtsi in it, and these are for a network
++	 * processor that nothing starts here.
++	 */
++	reserved-memory {
++		/delete-node/ npu_binary@84000000;
++		/delete-node/ npu_flag@84B0000;
++		/delete-node/ npu_pkt@85000000;
++		/delete-node/ npu_phyaddr@86B00000;
++		/delete-node/ npu_rxdesc@86D00000;
++
++		atf@80000000 {
++			reg = <0x80000000 0x40000>;
++			no-map;
++		};
++
++		/* where the stock firmware keeps its crash log */
++		ramoops@8ff80000 {
++			compatible = "ramoops";
++			reg = <0x8ff80000 0x80000>;
++			no-map;
++			record-size = <0x20000>;
++			console-size = <0x20000>;
++			pmsg-size = <0x1000>;
++			ecc-size = <16>;
++		};
++	};
++
++	/*
++	 * One window with several LEDs behind it. The stock firmware shows
++	 * white as red, green and blue together. That amber lights when its
++	 * pin is low is a guess.
++	 */
++	leds {
++		compatible = "gpio-leds";
++
++		led_red: led-red {
++			color = <LED_COLOR_ID_RED>;
++			function = LED_FUNCTION_STATUS;
++			gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
++			default-state = "off";
++		};
++
++		led-green {
++			color = <LED_COLOR_ID_GREEN>;
++			function = LED_FUNCTION_STATUS;
++			gpios = <&gpio0 11 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++
++		led-blue {
++			color = <LED_COLOR_ID_BLUE>;
++			function = LED_FUNCTION_STATUS;
++			gpios = <&gpio0 1 GPIO_ACTIVE_LOW>;
++			default-state = "off";
++		};
++
++		led_amber: led-amber {
++			color = <LED_COLOR_ID_AMBER>;
++			function = LED_FUNCTION_STATUS;
++			gpios = <&gpio0 10 GPIO_ACTIVE_LOW>;
++			default-state = "on";
++		};
++	};
++
++	keys {
++		/* the GPIO driver has no interrupts, so the buttons are polled */
++		compatible = "gpio-keys-polled";
++		poll-interval = <100>;
++
++		key-restart {
++			label = "reset";
++			linux,code = <KEY_RESTART>;
++			gpios = <&gpio0 0 GPIO_ACTIVE_LOW>;
++		};
++
++		key-wps {
++			label = "wps";
++			linux,code = <KEY_WPS_BUTTON>;
++			gpios = <&gpio0 8 GPIO_ACTIVE_LOW>;
++		};
++
++		key-rfkill {
++			label = "wifi";
++			linux,code = <KEY_RFKILL>;
++			gpios = <&gpio0 27 GPIO_ACTIVE_LOW>;
++		};
++	};
++};
++
++&gpio0 {
++	status = "okay";
++
++	/*
++	 * Laser off. Low switches the fibre transmitter on, high switches it
++	 * off (from the stock kernel modules of this board, not measured with
++	 * light). The stock device tree calls the pin active-low; do not copy
++	 * that, output-high would then drive it low.
++	 *
++	 * U-Boot leaves the pin an input that reads high (measured). The boot
++	 * guard in front of the kernel drives it high before Linux starts.
++	 */
++	pon-tx-disable-hog {
++		gpio-hog;
++		gpios = <16 GPIO_ACTIVE_HIGH>;
++		output-high;
++		line-name = "pon-tx-disable";
++	};
++};
++
++&gpio1 {
++	status = "okay";
++};
++
++&eth {
++	status = "okay";
++};
++
++&switch {
++	status = "okay";
++};
++
++/*
++ * lanN is what the stock firmware calls port N (eth0.N). Not compared with
++ * the print on the case.
++ */
++&gsw_port1 {
++	label = "lan1";
++};
++
++&gsw_port2 {
++	label = "lan2";
++};
++
++&gsw_port3 {
++	label = "lan3";
++};
++
++&gsw_port4 {
++	label = "lan4";
++};
++
++&pcie0 {
++	status = "okay";
++};
++
++&pcie1 {
++	status = "okay";
++
++	/* the root port is device 1 on bus 0 of domain 1 */
++	pcie@1,0 {
++		reg = <0x0800 0 0 0 0>;
++		#address-cells = <3>;
++		#size-cells = <2>;
++		device_type = "pci";
++		ranges;
++
++		wifi@0,0 {
++			compatible = "mediatek,mt76";
++			reg = <0x0000 0 0 0 0>;
++			nvmem-cells = <&eeprom_art>;
++			nvmem-cell-names = "eeprom";
++		};
++	};
++};
++
++&nand {
++	partitions {
++		compatible = "fixed-partitions";
++		#address-cells = <1>;
++		#size-cells = <1>;
++
++		partition@0 {
++			label = "u-boot";
++			reg = <0x0 0x100000>;
++			read-only;
++		};
++
++		/*
++		 * Holds both banks of the stock firmware, the U-Boot
++		 * environment, art and boarddata. Read-only until our
++		 * firmware has proven itself: UBI moves blocks of any volume
++		 * by itself as soon as it may write.
++		 */
++		partition@100000 {
++			compatible = "linux,ubi";
++			label = "ubi";
++			reg = <0x100000 0x1ff00000>;
++			read-only;
++
++			volumes {
++				ubi-volume-art {
++					volname = "art";
++
++					nvmem-layout {
++						compatible = "fixed-layout";
++						#address-cells = <1>;
++						#size-cells = <1>;
++
++						eeprom_art: eeprom@c0000 {
++							reg = <0xc0000 0x1000>;
++						};
++					};
++				};
++			};
++		};
++	};
++};
+diff --git a/target/linux/airoha/en7523/base-files/etc/board.d/02_network b/target/linux/airoha/en7523/base-files/etc/board.d/02_network
+new file mode 100755
+index 0000000000..34fd83be05
+--- /dev/null
++++ b/target/linux/airoha/en7523/base-files/etc/board.d/02_network
+@@ -0,0 +1,41 @@
++. /lib/functions/uci-defaults.sh
++. /lib/functions/system.sh
++
++en7523_setup_interfaces()
++{
++	local board="$1"
++
++	case "$board" in
++	gxgroup,mt41p)
++		# The WAN side is the fibre, which this image does not drive.
++		ucidef_set_interface_lan "lan1 lan2 lan3 lan4"
++		;;
++	*)
++		echo "Unsupported hardware. Network interfaces not initialized"
++		;;
++	esac
++}
++
++en7523_setup_macs()
++{
++	local board="$1"
++	local base
++
++	case "$board" in
++	gxgroup,mt41p)
++		# 3: set by lib/preinit/10_fix_eth_mac.sh, not made up by the driver
++		[ "$(cat /sys/class/net/eth0/addr_assign_type)" = 3 ] || return
++		base=$(cat /sys/class/net/eth0/address)
++		ucidef_set_interface_macaddr "lan" "$base"
++		ucidef_set_label_macaddr "$base"
++		;;
++	esac
++}
++
++board_config_update
++board=$(board_name)
++en7523_setup_interfaces $board
++en7523_setup_macs $board
++board_config_flush
++
++exit 0
+diff --git a/target/linux/airoha/en7523/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac b/target/linux/airoha/en7523/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
+new file mode 100644
+index 0000000000..d9f455ecf7
+--- /dev/null
++++ b/target/linux/airoha/en7523/base-files/etc/hotplug.d/ieee80211/11_fix_wifi_mac
+@@ -0,0 +1,17 @@
++[ "$ACTION" = "add" ] || exit 0
++
++PHYNBR=${DEVPATH##*/phy}
++
++[ -n "$PHYNBR" ] || exit 0
++
++. /lib/functions.sh
++. /lib/functions/system.sh
++
++case $(board_name) in
++gxgroup,mt41p)
++	base=$(get_mac_label)
++	[ -n "$base" ] || exit 0
++	[ "$PHYNBR" = "0" ] && macaddr_add "$base" 2 > /sys${DEVPATH}/macaddress
++	[ "$PHYNBR" = "1" ] && macaddr_add "$base" 3 > /sys${DEVPATH}/macaddress
++	;;
++esac
+diff --git a/target/linux/airoha/en7523/base-files/lib/preinit/10_fix_eth_mac.sh b/target/linux/airoha/en7523/base-files/lib/preinit/10_fix_eth_mac.sh
+new file mode 100644
+index 0000000000..3971f62a9a
+--- /dev/null
++++ b/target/linux/airoha/en7523/base-files/lib/preinit/10_fix_eth_mac.sh
+@@ -0,0 +1,23 @@
++. /lib/functions.sh
++. /lib/functions/system.sh
++
++preinit_set_mac_address() {
++	local arg base dev
++
++	case $(board_name) in
++	gxgroup,mt41p)
++		# U-Boot passes the base address on the kernel command line.
++		for arg in $(cat /proc/cmdline); do
++			case "$arg" in
++			ethaddr=*) base=$(macaddr_canonicalize "${arg#ethaddr=}") ;;
++			esac
++		done
++		[ -n "$base" ] || return
++		for dev in eth0 lan1 lan2 lan3 lan4; do
++			ip link set dev $dev address "$base"
++		done
++		;;
++	esac
++}
++
++boot_hook_add preinit_main preinit_set_mac_address
+diff --git a/target/linux/airoha/image/en7523.mk b/target/linux/airoha/image/en7523.mk
+index 9cbe7594df..08db7cff46 100644
+--- a/target/linux/airoha/image/en7523.mk
++++ b/target/linux/airoha/image/en7523.mk
+@@ -8,3 +8,39 @@ define Device/airoha_en7523-evb
+   DEVICE_DTS := en7523-evb
+ endef
+ TARGET_DEVICES += airoha_en7523-evb
++
++# Small code in front of the kernel: laser off, watchdog on.
++define Build/mt41p-boot-guard
++	$(TARGET_CROSS)gcc -marm -march=armv7-a -Os -Wall -Werror -ffreestanding \
++		-fno-toplevel-reorder -fno-pic -fno-stack-protector \
++		-fno-asynchronous-unwind-tables -mno-unaligned-access \
++		-nostdlib -static -Wl,-Ttext=$(KERNEL_LOADADDR),-e,_start,--build-id=none \
++		-o $@.guard.elf mt41p-boot-guard.c
++	$(TARGET_CROSS)objcopy -O binary -j .text -j .rodata $@.guard.elf $@.guard
++	[ $$(stat -c %s $@.guard) -le 16384 ]
++	dd if=$@.guard of=$@.new bs=32768 conv=sync
++	cat $@ >> $@.new
++	mv $@.new $@
++	rm -f $@.guard $@.guard.elf
++endef
++
++# U-Boot asks for the config by name, unpacks the kernel to at most 16 MiB and
++# reads it from one UBI volume, the root file system from another.
++# The spare 4 KiB block after the root file system is where the overlay is
++# looked for; without it some image sizes come up without any overlay.
++define Device/gxgroup_mt41p
++  DEVICE_VENDOR := GX Group
++  DEVICE_MODEL := MT41P
++  DEVICE_DTS := en7523-gxgroup-mt41p
++  DEVICE_DTS_CONFIG := en7523-sutlej-mt41p
++  DEVICE_PACKAGES := kmod-mt7915e kmod-mt7916-firmware wpad-basic-mbedtls
++  KERNEL := kernel-bin | mt41p-boot-guard | check-size 16777215 | lzma | \
++	fit lzma $$(KDIR)/image-$$(firstword $$(DEVICE_DTS)).dtb
++  KERNEL_INITRAMFS := $$(KERNEL)
++  IMAGES := boot.itb rootfs.squashfs sysupgrade.bin
++  IMAGE/boot.itb := append-kernel
++  IMAGE/rootfs.squashfs := append-rootfs | pad-to 64k | pad-extra 4096
++  IMAGE/sysupgrade.bin := append-rootfs | pad-to 64k | pad-extra 4096 | \
++	sysupgrade-tar rootfs=$$$$@ | append-metadata
++endef
++TARGET_DEVICES += gxgroup_mt41p
+diff --git a/target/linux/airoha/image/mt41p-boot-guard.c b/target/linux/airoha/image/mt41p-boot-guard.c
+new file mode 100644
+index 0000000000..4053ad2e25
+--- /dev/null
++++ b/target/linux/airoha/image/mt41p-boot-guard.c
+@@ -0,0 +1,210 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * GX Group MT41P: what U-Boot starts instead of the kernel, which sits
++ * 32 KiB behind it.
++ *
++ * - It holds the laser off: GPIO 16 high, before anything else runs.
++ * - It starts the hardware watchdog. A kernel that hangs then ends in a
++ *   restart, and U-Boot goes back to the stock firmware in the other bank by
++ *   itself, because the first start of a new bank is only tried once.
++ *
++ * Built with -DPROBE it starts no kernel: it writes down what it finds, where
++ * the stock firmware shows it after the restart
++ * (/sys/fs/pstore/console-ramoops-0), and lets the watchdog fire.
++ */
++/* First in the image (-fno-toplevel-reorder). */
++__asm__(
++"	.text\n"
++"	.arm\n"
++"	.globl	_start\n"
++"_start:\n"
++"	mov	r4, r0\n"
++"	mov	r5, r1\n"
++"	mov	r6, r2\n"
++"	adr	r7, _start\n"
++"	add	sp, r7, #0x7f00\n"	/* below the kernel */
++"	bl	guard\n"
++"	mov	r0, r4\n"
++"	mov	r1, r5\n"
++"	mov	r2, r6\n"
++"	add	pc, r7, #0x8000\n"	/* the kernel */
++"	.asciz	\"MT41P boot guard\"\n"
++"	.balign	4\n");
++
++typedef unsigned int u32;
++typedef unsigned long long u64;
++
++#define REG(a)		(*(volatile u32 *)(a))
++
++#define GPIO_DATA	REG(0x1fbf0204)
++#define GPIO_DIR1	REG(0x1fbf0220)		/* pins 16 to 31, 2 bits each */
++#define GPIO_OE		REG(0x1fbf0214)
++#define LASER_OFF	(1u << 16)
++
++#define TIMER_CTRL	REG(0x1fbf0100)
++#define  WDT_BITS	((1u << 25) | (1u << 21) | (1u << 5))
++#define WDT_LOAD	REG(0x1fbf012c)
++#define WDT_CUR		REG(0x1fbf0130)
++#define WDT_RELOAD	REG(0x1fbf0138)
++
++static void laser_off(void)
++{
++	GPIO_DATA |= LASER_OFF;
++	GPIO_DIR1 = (GPIO_DIR1 & ~3u) | 1u;
++	GPIO_DATA |= LASER_OFF;
++	GPIO_OE |= LASER_OFF;
++}
++
++/* The order of the trusted firmware, which restarts the router this way. */
++static void watchdog(u32 ticks)
++{
++	WDT_LOAD = ticks;
++	TIMER_CTRL |= WDT_BITS;
++	WDT_RELOAD = 1;
++}
++
++#ifndef PROBE
++
++void guard(void);
++void guard(void)
++{
++	laser_off();
++	watchdog(0xffffffff);
++}
++
++#else
++
++/* the console zone of the stock firmware's crash log */
++#define ZONE		0x8ffdf000u
++#define ZONE_SIZE	0x20000u
++#define ZONE_SIG	0x43474244u
++#define PROBE_TICKS	0x60000000u
++
++static u32 len;
++
++static void putch(char c)
++{
++	((volatile char *)(ZONE + 12))[len++] = c;
++	REG(ZONE + 8) = len;
++	__asm__ volatile("dsb sy");
++}
++
++static void text(const char *s)
++{
++	while (*s)
++		putch(*s++);
++}
++
++static void hex(const char *name, u32 v)
++{
++	int i;
++
++	text("probe: ");
++	text(name);
++	text(" 0x");
++	for (i = 28; i >= 0; i -= 4)
++		putch("0123456789abcdef"[(v >> i) & 15]);
++	putch('\n');
++}
++
++static u64 now(void)
++{
++	u32 lo, hi;
++
++	__asm__ volatile("isb; mrrc p15, 1, %0, %1, c14" : "=r"(lo), "=r"(hi));
++	return ((u64)hi << 32) | lo;
++}
++
++#define CP15(op1, crn, crm, op2) ({ u32 v; \
++	__asm__ volatile("mrc p15, " #op1 ", %0, " #crn ", " #crm ", " #op2 : "=r"(v)); v; })
++
++void probe(u32 r0, u32 r1, u32 dtb);
++void probe(u32 r0, u32 r1, u32 dtb)
++{
++	u32 i, freq, hz, a, b, before[8], cpsr;
++	u64 t0;
++
++	before[0] = GPIO_DATA;
++	before[1] = REG(0x1fbf0200);
++	before[2] = GPIO_DIR1;
++	before[3] = GPIO_OE;
++	before[4] = TIMER_CTRL;
++	before[5] = WDT_LOAD;
++	before[6] = WDT_CUR;
++	laser_off();
++	watchdog(PROBE_TICKS);
++
++	len = 0;	/* nobody clears our .bss */
++	/*
++	 * Noise where the check sums are: the stock firmware then finds more
++	 * errors than it can repair and shows the text as it is. With zeros
++	 * it "repairs" the few bytes of the header to zeros.
++	 */
++	for (i = 0, a = 1; i < ZONE_SIZE; i += 4)
++		REG(ZONE + i) = a = a * 1664525u + 1013904223u;
++	REG(ZONE) = ZONE_SIG;
++	REG(ZONE + 4) = 0;
++	REG(ZONE + 8) = 0;
++
++	text("probe: MT41P, U-Boot started our image from the new bank\n");
++	hex("r0", r0);
++	hex("r1", r1);
++	hex("dtb", dtb);
++	hex("dtb magic", dtb && !(dtb & 3) ? REG(dtb) : 0);
++	__asm__ volatile("mrs %0, cpsr" : "=r"(cpsr));
++	hex("cpsr", cpsr);
++	hex("midr", CP15(0, c0, c0, 0));
++	hex("sctlr", CP15(0, c1, c0, 0));
++	freq = CP15(0, c14, c0, 0);
++	hex("cntfrq", freq);
++	hex("gpio data before", before[0]);
++	hex("gpio dir0 before", before[1]);
++	hex("gpio dir1 before", before[2]);
++	hex("gpio oe before", before[3]);
++	hex("gpio data now", GPIO_DATA);
++	hex("gpio dir1 now", GPIO_DIR1);
++	hex("gpio oe now", GPIO_OE);
++	hex("timer ctrl before", before[4]);
++	hex("wdt load before", before[5]);
++	hex("wdt value before", before[6]);
++	hex("timer ctrl now", TIMER_CTRL);
++	hex("wdt load now", WDT_LOAD);
++
++	hz = freq ? freq : 25000000;
++	t0 = now();
++	a = WDT_CUR;
++	while (now() - t0 < hz)
++		;
++	b = WDT_CUR;
++	hex("wdt value", a);
++	hex("wdt value a second later", b);
++	hex("wdt ticks per second", a - b);
++
++	/* The last line before the restart tells how long it took. */
++	for (i = 1; i <= 60; i++) {
++		while (now() - t0 < (u64)hz * i)
++			;
++		hex("second", i);
++	}
++
++	text("probe: the watchdog did not fire, asking the trusted firmware\n");
++	{
++		register u32 fn __asm__("r0") = 0x84000009;	/* PSCI SYSTEM_RESET */
++
++		__asm__ volatile(".arch_extension sec\n smc #0" : "+r"(fn) : :
++				 "r1", "r2", "r3", "r12", "lr", "memory");
++	}
++	text("probe: that did not work either\n");
++	for (;;)
++		;
++}
++
++__asm__(
++"	.globl	guard\n"
++"guard:\n"
++"	mov	r0, r4\n"
++"	mov	r1, r5\n"
++"	mov	r2, r6\n"
++"	b	probe\n");
++
++#endif
+-- 
+2.56.1
+

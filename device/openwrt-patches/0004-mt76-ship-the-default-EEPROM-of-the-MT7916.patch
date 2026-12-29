@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sat, 26 Dec 2026 23:09:42 +0530
+Subject: [PATCH 4/9] mt76: ship the default EEPROM of the MT7916
+
+The driver falls back to mediatek/mt7916_eeprom.bin when it finds no valid
+calibration. As in OpenWrt pull request 20104.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ package/kernel/mt76/Makefile | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/package/kernel/mt76/Makefile b/package/kernel/mt76/Makefile
+index c94f129274..8fbc840e1b 100644
+--- a/package/kernel/mt76/Makefile
++++ b/package/kernel/mt76/Makefile
+@@ -622,6 +622,7 @@ endef
+ define KernelPackage/mt7916-firmware/install
+ 	$(INSTALL_DIR) $(1)/lib/firmware/mediatek
+ 	cp \
++		$(PKG_BUILD_DIR)/firmware/mt7916_eeprom.bin \
+ 		$(PKG_BUILD_DIR)/firmware/mt7916_wa.bin \
+ 		$(PKG_BUILD_DIR)/firmware/mt7916_wm.bin \
+ 		$(PKG_BUILD_DIR)/firmware/mt7916_rom_patch.bin \
+-- 
+2.56.1
+

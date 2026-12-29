@@ -1,0 +1,209 @@
+#!/bin/sh
+# For tests/fibre-vm.sh: /init of the emulated router. Every line that starts
+# with "= " is read by vm.py.
+export PATH=/t:/usr/sbin:/usr/bin:/sbin:/bin FIBRE_RX_PAUSE=60
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t debugfs debugfs /sys/kernel/debug
+mount -t tmpfs -o size=4m tmpfs /tmp
+mknod /dev/kmsg c 1 11
+mknod /dev/null c 1 3
+mknod /dev/zero c 1 5
+echo 1 > /proc/sys/kernel/printk
+mkdir -p /tmp/sysinfo
+echo gxgroup,mt41p > /tmp/sysinfo/board_name
+: > /tmp/boot-guard.keep
+# as /etc/init.d/boot and procd do it: every module the image loads is there
+mount -t pstore pstore /sys/fs/pstore
+kmodloader /etc/modules-boot.d/
+kmodloader /etc/modules.d/
+insmod /t/test-art.ko
+cp -r /t/fibre /tmp/fibre
+OK=--fibre-unplugged-and-power-was-cut
+
+case_() { echo; echo "= CASE $1"; busybox sleep 1; }
+# go <exit status> <modules of ours that stay> <arguments>
+go() {
+	want="$1 $2"; shift 2
+	sh /tmp/fibre/fibre-rx.sh "$@"
+	rc=$?
+	got="$rc $(grep -cE '^(mt41p_fibre|i2c_en7528_sif|optical_frontend|en7571|phy_airoha_xpon|phy_airoha_xpon_en7523|gpon_rxmon) ' /proc/modules)"
+	echo
+	[ "$got" = "$want" ] && echo "= OK $*" || echo "= FAIL $*: exit and modules left are $got, wanted $want"
+}
+again() { echo; echo "= AGAIN"; busybox sleep 1; }
+said() { grep -q "$1" /tmp/fibre-rx.log && echo "= OK it says so" || echo "= FAIL it never said: $1"; }
+# full <commands>: /tmp gets full while the next run watches, then these
+full() {
+	rm -f /tmp/fibre-rx.log
+	(until grep -q "watching for" /tmp/fibre-rx.log 2>/dev/null; do busybox sleep 1; done
+	cat /dev/zero > /tmp/fill 2>/dev/null
+	eval "$1") &
+}
+
+case_ "the image as it is"
+for m in i2c_dev i2c_core hwmon mt7915e; do
+	grep -q "^$m " /proc/modules && echo "= OK $m is loaded" || echo "= FAIL $m is not loaded"
+done
+case_ "no proof of a power cut"
+umount /sys/fs/pstore
+go 1 0 check
+go 1 0 optics 1 $OK
+mount -t pstore pstore /sys/fs/pstore
+# mounted and empty, but without the driver nothing would ever be in it
+echo 5ff80000.ramoops > /sys/bus/platform/drivers/ramoops/unbind
+go 1 0 check
+# when it starts again it finds this kernel's log in RAM, as after a restart
+echo 5ff80000.ramoops > /sys/bus/platform/drivers/ramoops/bind
+[ -s /sys/fs/pstore/console-ramoops-0 ] && echo "= OK there is a log" || echo "= FAIL there is no log"
+go 1 0 check
+rm /sys/fs/pstore/*
+case_ "every step"
+go 0 0 check
+go 0 0 optics 1 $OK
+go 0 0 ddm 1 $OK
+go 0 0 apd 10 $OK
+go 0 0 phy 2 $OK
+go 0 0 mac 2 $OK
+case_ "light later"
+go 0 0 mac 5 $OK --fibre-goes-in-later
+again
+case_ "light, but the signal wire is not there"
+go 4 0 mac 3 $OK --fibre-goes-in-later
+again
+go 0 0 signal 2 $OK
+case_ "light, the wire turned round, no lock"
+go 4 0 signal 3 $OK --fibre-goes-in-later
+again
+for c in "the pin goes low" "the pin group goes on" "the PWM takes the pin"; do
+	case_ "$c"
+	go 3 7 mac 2 $OK
+	again
+	go 0 0 stop
+done
+case_ "the fibre is still in"
+go 1 0 apd 10 $OK
+again
+case_ "light and other trouble"
+rm /tmp/fibre-rx.log
+go 1 0 apd 10 $OK
+said "PULL THE FIBRE OUT"
+again
+for c in "the chip is gone while the bias is on" "the chip does not take the switch-off"; do
+	case_ "$c"
+	rm /tmp/fibre-rx.log
+	go 1 0 apd 10 $OK
+	said "BIAS OF THE PHOTODIODE MAY STILL BE ON"
+	go 1 0 check
+	go 1 0 stop
+	again
+	dmesg -c >> /tmp/kernel.log	# a power cut would do that
+	rm /tmp/fibre-rx/stuck
+	go 0 0 optics 1 $OK
+done
+case_ "a full /tmp and a complaint of the kernel"
+full 'echo "BUG: made up by the test" > /dev/kmsg'
+go 1 0 mac 9 $OK
+rm /tmp/fill
+case_ "a full /tmp and i2c_dev is back"
+full 'insmod i2c-dev'
+go 1 0 mac 9 $OK
+rm /tmp/fill
+case_ "something goes on filling /tmp"
+full 'while [ ! -e /tmp/enough ]; do cat /dev/zero >> /tmp/fill; done 2>/dev/null'
+go 1 0 mac 40 $OK
+go 0 0 stop
+: > /tmp/enough
+wait
+rm /tmp/fill
+# resets <condition>: how often the PHY's receiver was reset, and how often somebody
+# got at the PHY meanwhile (test-pulse.c, on the other core)
+resets() {
+	pulses=$(cat /sys/module/test_pulse/parameters/pulses) met=$(cat /sys/module/test_pulse/parameters/met)
+	rmmod test-pulse
+	[ "$pulses" "$1" "$2" ] && [ "$met" = 0 ] && echo "= OK $pulses resets, $met reads in one" ||
+		echo "= FAIL $pulses resets, wanted $1 $2, and $met reads in one"
+}
+grep -q '^processor.*1$' /proc/cpuinfo && echo "= OK two cores" || echo "= FAIL only one core"
+case_ "dark, and the PHY says there is a signal"
+insmod /t/test-pulse.ko
+go 0 0 phy 20 $OK
+resets -eq 0
+again
+# the pulse steps: there must be many, all in the dark, and the lock has to hold
+case_ "resets in the dark"
+rm /tmp/fibre-rx.log
+insmod /t/test-pulse.ko
+go 0 0 pulse 20 $OK
+resets -ge 10
+said "passed without a fibre: [0-9][0-9]* resets of the receiver in the dark, [0-9][0-9]* reads meanwhile"
+dmesg | grep -c "TEST, never with a fibre: the PHY's receiver is reset every 1000 ms" > /tmp/n
+[ "$(cat /tmp/n)" = 1 ] && echo "= OK the kernel's log says so" || echo "= FAIL the kernel's log has $(cat /tmp/n) lines about it"
+insmod /t/test-pulse.ko
+go 0 0 pulse-mac 20 $OK
+resets -ge 10
+again
+case_ "resets in the dark, and the PHY says no signal"
+rm /tmp/fibre-rx.log
+go 1 0 pulse 5 $OK
+said "no reset of the PHY's receiver since the last look, 0 in all"
+case_ "resets in the dark, and light comes"
+rm /tmp/fibre-rx.log
+go 1 0 pulse 20 $OK
+said "LIGHT ARRIVES: the fibre is still in the socket"
+again
+case_ "light, and the PHY does not lock"
+insmod /t/test-pulse.ko
+go 4 0 mac 20 $OK --fibre-goes-in-later
+resets -ge 2
+again
+case_ "a burst is counted"
+go 1 0 mac 2 $OK
+again
+case_ "a burst is counted without the MAC"
+go 1 0 phy 2 $OK
+again
+case_ "0x1fb00860 is not there"
+rm /tmp/fibre-rx.log
+go 0 0 phy 1 $OK
+said "0x1fb00860 is not there"
+again
+case_ "the laser's DAC is not 0"
+go 1 0 optics 1 $OK
+again
+case_ "no chip on the bus"
+go 1 0 optics 1 $OK
+again
+case_ "no calibration"
+rmmod test-art
+go 1 0 optics 1 $OK
+insmod /t/test-art.ko
+case_ "stopped by hand"
+(busybox sleep 12; kill -TERM "$(pgrep -f 'fibre-rx.sh mac' | head -n 1)") &
+go 1 0 mac 9 $OK
+case_ "a second window"
+(busybox sleep 12
+sh /tmp/fibre/fibre-rx.sh check; echo $? > /tmp/rc
+sh /tmp/fibre/fibre-rx.sh stop; echo $? >> /tmp/rc) > /tmp/window2 2>&1 &
+go 1 0 mac 9 $OK
+wait
+got=$(echo $(cat /tmp/rc) $(grep -c 'running already\|told to stop\|all modules are out' /tmp/window2))
+[ "$got" = "1 0 3" ] && echo "= OK check refuses, stop waits" || { echo "= FAIL second window: $got"; cat /tmp/window2; }
+case_ "nobody reads the output"
+rm /tmp/fibre-rx.log
+(sh /tmp/fibre/fibre-rx.sh mac 9 $OK; echo $? > /tmp/rc) 2>&1 | head -n 28
+echo
+got="$(cat /tmp/rc) $(cat /proc/modules | grep -cE 'en7571|xpon|rxmon|mt41p') $(tail -n 1 /tmp/fibre-rx.log | grep -c 'all modules are out')"
+[ "$got" = "1 0 1" ] && echo "= OK the connection breaks" || echo "= FAIL the connection breaks: $got"
+case_ "all well again"
+go 0 0 mac 1 $OK
+
+case_ "the kernel's log"
+if { cat /tmp/kernel.log; dmesg; } | grep -v "made up by the test" | grep -E 'WARNING|BUG|Oops|Internal error|refcount|OF: ERROR|Unable to handle|stays without'; then
+	echo "= FAIL the kernel complained"
+else
+	echo "= OK no complaint"
+fi
+echo "= END"
+busybox sleep 1
+poweroff -f

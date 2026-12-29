@@ -1,0 +1,11 @@
+# Tests only: the virtual router's network ports get the router's names.
+vm_ports() {
+	local dev
+
+	for dev in eth0 eth1; do
+		[ "$(cat /sys/class/net/$dev/address 2>/dev/null)" = 02:00:00:00:00:02 ] || continue
+		ip link set $dev name lan1
+	done
+	[ -e /sys/class/net/eth0 ] || ip link set eth1 name eth0
+}
+boot_hook_add preinit_main vm_ports

@@ -1,0 +1,75 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sat, 26 Dec 2026 23:09:42 +0530
+Subject: [PATCH 3/9] airoha: ignore the unusable BAR 0 of the EN7523 PCIe root
+ ports
+
+Without this the kernel refuses to enable the root ports and WiFi stays
+out of reach.
+
+The failure and the remedy, to clear this BAR, are described in Kiwironic's port
+for the same chip (https://github.com/Kiwironic/openwrt-en7523, commit 6ecdb610b8c4:
+docs/PCI-Quirk-EN7523.md and patches/kernel/960-pci-quirk-en7523-rootport-clear-bar0.patch;
+by its README a patch has the licence of the file it changes, GPL-2.0 here).
+
+Compiled, not run on a router yet.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ...-quirks-ignore-EN7523-root-port-BAR0.patch | 44 +++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/960-PCI-quirks-ignore-EN7523-root-port-BAR0.patch
+
+diff --git a/target/linux/airoha/patches-6.18/960-PCI-quirks-ignore-EN7523-root-port-BAR0.patch b/target/linux/airoha/patches-6.18/960-PCI-quirks-ignore-EN7523-root-port-BAR0.patch
+new file mode 100644
+index 0000000000..92b8bf70ad
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/960-PCI-quirks-ignore-EN7523-root-port-BAR0.patch
+@@ -0,0 +1,44 @@
++Subject: [PATCH] PCI: ignore the unusable BAR 0 of the EN7523 root ports
++
++BAR 0 of the EN7523 root ports (14c3:0810 and 14c3:0811) reports the size
++of the inbound window that pcie-mediatek programs, 8 GiB. A 32-bit kernel
++without LPAE marks such a BAR as unset, and pci_enable_resources() then
++refuses to enable the bridge. The WiFi chip behind it stays out of reach.
++
++The failure and the remedy, to clear this BAR, are described in Kiwironic's port
++for the same chip (https://github.com/Kiwironic/openwrt-en7523, commit 6ecdb610b8c4:
++docs/PCI-Quirk-EN7523.md and patches/kernel/960-pci-quirk-en7523-rootport-clear-bar0.patch;
++by its README a patch has the licence of the file it changes, GPL-2.0 here).
++
++This patch is written differently: it drops the BAR only when it is unset, and in
++an earlier step. A usable BAR is left alone.
++
++Compiled for ARM. Not run on hardware yet.
++---
++--- a/drivers/pci/quirks.c
+++++ b/drivers/pci/quirks.c
++@@ -6407,3 +6407,24 @@
++ DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_GLI, 0x9750, pci_mask_replay_timer_timeout);
++ DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_GLI, 0x9755, pci_mask_replay_timer_timeout);
++ #endif
+++
+++/*
+++ * EN7523 root ports: BAR 0 reports the size of the inbound window that
+++ * pcie-mediatek programs (8 GiB). A 32-bit kernel cannot place it, and an
+++ * unset BAR makes pci_enable_resources() refuse to enable the bridge.
+++ * Nothing uses this BAR as a resource, so forget it.
+++ */
+++static void quirk_en7523_root_port_bar0(struct pci_dev *dev)
+++{
+++	struct resource *r = &dev->resource[0];
+++
+++	if (!(r->flags & IORESOURCE_UNSET))
+++		return;
+++
+++	pci_info(dev, "BAR 0: ignoring unusable root port BAR\n");
+++	r->start = 0;
+++	r->end = 0;
+++	r->flags = 0;
+++}
+++DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_MEDIATEK, 0x0810, quirk_en7523_root_port_bar0);
+++DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_MEDIATEK, 0x0811, quirk_en7523_root_port_bar0);
+-- 
+2.56.1
+

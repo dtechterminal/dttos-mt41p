@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 07:57:01 +0530
+Subject: [PATCH] airoha: en7523: read the CPU temperature
+
+The sensor is read like the one of the EN7581, with other registers and other
+numbers. They come from the machine code of the GX Group MT41P's stock
+firmware: kernel, thermal.ko and boot loader.
+
+The temperature shows up in /sys/class/thermal/thermal_zone0/temp. There are
+no trip points: a wrong reading must not switch the router off. The driver
+gives an error for anything below -40 or above 150 degrees.
+
+The registers are in the first block of the existing scu node, which becomes a
+syscon for this.
+
+Built as a module that is loaded at the start.
+
+Not tried on the router.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ target/linux/airoha/dts/en7523.dtsi           |  20 +-
+ target/linux/airoha/en7523/target.mk          |   2 +-
+ target/linux/airoha/modules.mk                |  17 ++
+ .../946-thermal-airoha-add-the-EN7523.patch   | 256 ++++++++++++++++++
+ 4 files changed, 293 insertions(+), 2 deletions(-)
+ create mode 100644 target/linux/airoha/patches-6.18/946-thermal-airoha-add-the-EN7523.patch
+
+diff --git a/target/linux/airoha/dts/en7523.dtsi b/target/linux/airoha/dts/en7523.dtsi
+index daf0045..e50bd44 100644
+--- a/target/linux/airoha/dts/en7523.dtsi
++++ b/target/linux/airoha/dts/en7523.dtsi
+@@ -85,8 +85,9 @@
+ 		};
+ 	};
+ 
++	/* syscon: the temperature sensor is read through the first register block */
+ 	scu: system-controller@1fa20000 {
+-		compatible = "airoha,en7523-scu";
++		compatible = "airoha,en7523-scu", "syscon";
+ 		reg = <0x1fa20000 0x400>,
+ 		      <0x1fb00000 0x1000>;
+ 		#clock-cells = <1>;
+@@ -116,6 +117,15 @@
+ 			     <GIC_PPI 10 IRQ_TYPE_LEVEL_LOW>;
+ 	};
+ 
++	/* For display only: no trip points, and no cooling device to act on */
++	thermal-zones {
++		cpu-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <0>;
++			thermal-sensors = <&thermal>;
++		};
++	};
++
+ 	uart1: serial@1fbf0000 {
+ 		compatible = "ns16550";
+ 		reg = <0x1fbf0000 0x30>;
+@@ -231,6 +241,14 @@
+ 		};
+ 	};
+ 
++	thermal: thermal-sensor@1efbd000 {
++		compatible = "airoha,en7523-thermal";
++		reg = <0x1efbd000 0x1000>;
++		interrupts = <GIC_SPI 23 IRQ_TYPE_LEVEL_HIGH>;
++		airoha,chip-scu = <&scu>;
++		#thermal-sensor-cells = <0>;
++	};
++
+ 	/*
+ 	 * The boot loader switches the clock off on every start. The state it
+ 	 * leaves the resets in is not known.
+diff --git a/target/linux/airoha/en7523/target.mk b/target/linux/airoha/en7523/target.mk
+index 2c420be..4be26f9 100644
+--- a/target/linux/airoha/en7523/target.mk
++++ b/target/linux/airoha/en7523/target.mk
+@@ -6,4 +6,4 @@ KERNELNAME:=Image dtbs
+ FEATURES+=source-only
+ 
+ DEFAULT_PACKAGES += \
+-	kmod-random-airoha
++	kmod-random-airoha kmod-thermal-airoha
+diff --git a/target/linux/airoha/modules.mk b/target/linux/airoha/modules.mk
+index a17a87e..bb4a8c9 100644
+--- a/target/linux/airoha/modules.mk
++++ b/target/linux/airoha/modules.mk
+@@ -40,3 +40,20 @@ define KernelPackage/random-airoha/description
+ endef
+ 
+ $(eval $(call KernelPackage,random-airoha))
++
++
++define KernelPackage/thermal-airoha
++  SUBMENU:=$(OTHER_MENU)
++  TITLE:=Airoha CPU temperature sensor
++  DEPENDS:=@TARGET_airoha_en7523 +kmod-thermal
++  KCONFIG:=CONFIG_AIROHA_THERMAL
++  FILES:=$(LINUX_DIR)/drivers/thermal/airoha_thermal.ko
++  AUTOLOAD:=$(call AutoProbe,airoha_thermal)
++endef
++
++define KernelPackage/thermal-airoha/description
++ Kernel module for the temperature sensor of the Airoha EN7523. The other
++ Airoha targets have the driver in their kernel.
++endef
++
++$(eval $(call KernelPackage,thermal-airoha))
+diff --git a/target/linux/airoha/patches-6.18/946-thermal-airoha-add-the-EN7523.patch b/target/linux/airoha/patches-6.18/946-thermal-airoha-add-the-EN7523.patch
+new file mode 100644
+index 0000000..9d464b1
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/946-thermal-airoha-add-the-EN7523.patch
+@@ -0,0 +1,256 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 08:10:00 +0530
++Subject: [PATCH] thermal/drivers/airoha: add the EN7523
++
++The sensor is read as on the EN7581. The registers in the chip SCU have other
++addresses, the ADC gives 20.1 or 19.5 steps per degree instead of 56.45, and
++the calibration word is in the lower half of its register.
++
++Registers, order of the writes and formula come from the machine code of the
++stock firmware of the GX Group MT41P (kernel and thermal.ko, which calls
++itself 7523.3.20210910), the place of the calibration word from its boot
++loader (BL2), which copies it there from the fuses.
++
++On this chip the registers are in the first block of the SCU node, which the
++clock driver uses too. They have no register in common. The node gets "syscon"
++as a second compatible, and airoha,chip-scu points to it.
++
++There is no interrupt and there are no trip points: a wrong reading must not
++switch the router off. Not run on hardware yet.
++---
++ drivers/thermal/airoha_thermal.c                   |  138 ++++++++++++++++++++
++ .../bindings/thermal/airoha,en7581-thermal.yaml    |    4 -
++ .../bindings/clock/airoha,en7523-scu.yaml          |   19 ++-
++ 3 files changed, 153 insertions(+), 8 deletions(-)
++
++--- a/drivers/thermal/airoha_thermal.c
+++++ b/drivers/thermal/airoha_thermal.c
++@@ -13,6 +13,22 @@
++ #include <linux/thermal.h>
++ 
++ /* SCU regs */
+++#define EN7523_PLLRG_PROTECT			0x264
+++#define EN7523_BG_CKEN				0x29c
+++#define   EN7523_BG_CK_EN			BIT(0)
+++/*
+++ * The vendor code uses only these inputs: 0x70 for the temperature, 0x71 and
+++ * 0x72 for supply voltages. The meaning of bits 6:4 is not known.
+++ */
+++#define EN7523_PWD_TADC				0x2ec
+++#define   EN7523_TADC_EN			BIT(7)
+++#define   EN7523_TADC_INPUT			GENMASK(6, 0)
+++#define   EN7523_TADC_INPUT_TEMP		0x70
+++#define EN7523_DOUT_TADC			0x2f0
+++/* In the second register block of the SCU node, the ones above in the first */
+++#define EN7523_PDIDR				0x05c
+++#define   EN7523_PDIDR_MASK			GENMASK(15, 0)
+++
++ #define EN7581_PLLRG_PROTECT			0x268
++ #define EN7581_PWD_TADC				0x2ec
++ #define   EN7581_MUX_TADC			GENMASK(3, 1)
++@@ -180,6 +196,19 @@
++ #define EN7581_PTPSPARE1			0xf24 /* PTPSPARE1 */
++ #define EN7581_EFUSE_TEMP_CPU_SENSOR_REG	0xf28 /* PTPSPARE2 */
++ 
+++/* On EN7523 the boot loader copies 16 fuse bits here, if the chip has them */
+++#define   EN7523_EFUSE_TEMP_OFFSET		GENMASK(15, 0)
+++
+++/* The vendor driver knows two versions of the chip, by PDIDR: 2 and others */
+++#define EN7523_SLOPE				1950
+++#define EN7523_SLOPE_V2				2010
+++#define EN7523_OFFSET				0x7aa7
+++#define EN7523_OFFSET_V2			0x878d
+++#define EN7523_INIT_TEMP_X10			300
+++/* A reading outside of these is taken as an error */
+++#define EN7523_TEMP_MIN				(-40 * 1000)
+++#define EN7523_TEMP_MAX				(150 * 1000)
+++
++ #define EN7581_SLOPE_X100_DIO_DEFAULT		5645
++ #define EN7581_SLOPE_X100_DIO_AVS		5645
++ 
++@@ -187,6 +216,8 @@
++ #define EN7581_INIT_TEMP_FTK_X10		620
++ #define EN7581_INIT_TEMP_NONK_X10		550
++ 
+++#define EN7523_SCU_THERMAL_PROTECT_KEY		0x80
+++
++ #define EN7581_SCU_THERMAL_PROTECT_KEY		0x12
++ #define EN7581_SCU_THERMAL_MUX_DIODE1		0x7
++ 
++@@ -754,6 +785,104 @@
++ 	return 0;
++ }
++ 
+++static int en7523_thermal_get_temp(struct thermal_zone_device *tz, int *temp)
+++{
+++	struct airoha_thermal_zone *zone = thermal_zone_device_priv(tz);
+++	u32 val;
+++	int ret;
+++
+++	/* With another input the ADC measures a supply voltage */
+++	ret = regmap_read(zone->priv->chip_scu, EN7523_PWD_TADC, &val);
+++	if (ret)
+++		return ret;
+++	if (!(val & EN7523_TADC_EN) ||
+++	    FIELD_GET(EN7523_TADC_INPUT, val) != EN7523_TADC_INPUT_TEMP)
+++		return -EIO;
+++
+++	ret = en7581_thermal_get_temp(tz, temp);
+++	if (ret)
+++		return ret;
+++
+++	if (*temp < EN7523_TEMP_MIN || *temp > EN7523_TEMP_MAX)
+++		return -ERANGE;
+++
+++	return 0;
+++}
+++
+++static const struct thermal_zone_device_ops en7523_thdev_ops = {
+++	.get_temp = en7523_thermal_get_temp,
+++};
+++
+++/* The writes and their order are those of the vendor driver */
+++static void en7523_thermal_setup_adc(struct airoha_thermal_priv *priv)
+++{
+++	u32 pllrg;
+++
+++	regmap_set_bits(priv->chip_scu, EN7523_BG_CKEN, EN7523_BG_CK_EN);
+++
+++	regmap_read(priv->chip_scu, EN7523_PLLRG_PROTECT, &pllrg);
+++	regmap_write(priv->chip_scu, EN7523_PLLRG_PROTECT, priv->pllrg_protect);
+++
+++	regmap_clear_bits(priv->chip_scu, EN7523_PWD_TADC, EN7523_TADC_EN);
+++	regmap_set_bits(priv->chip_scu, EN7523_PWD_TADC, EN7523_TADC_EN);
+++	regmap_update_bits(priv->chip_scu, EN7523_PWD_TADC, EN7523_TADC_INPUT,
+++			   EN7523_TADC_INPUT_TEMP);
+++
+++	regmap_write(priv->chip_scu, EN7523_PLLRG_PROTECT, pllrg);
+++
+++	usleep_range(10 * USEC_PER_MSEC, 11 * USEC_PER_MSEC);
+++}
+++
+++static int en7523_thermal_probe(struct platform_device *pdev,
+++				struct airoha_thermal_priv *priv)
+++{
+++	const struct reg_field dout = REG_FIELD(EN7523_DOUT_TADC, 0, 15);
+++	struct device *dev = &pdev->dev;
+++	struct regmap_field *field;
+++	void __iomem *base, *scu;
+++	struct device_node *np;
+++	u32 pdidr, efuse;
+++
+++	base = devm_platform_ioremap_resource(pdev, 0);
+++	if (IS_ERR(base))
+++		return PTR_ERR(base);
+++
+++	priv->chip_scu = syscon_regmap_lookup_by_phandle(dev->of_node,
+++							 "airoha,chip-scu");
+++	if (IS_ERR(priv->chip_scu))
+++		return PTR_ERR(priv->chip_scu);
+++
+++	field = devm_regmap_field_alloc(dev, priv->chip_scu, dout);
+++	if (IS_ERR(field))
+++		return PTR_ERR(field);
+++	priv->chip_scu_fields[AIROHA_THERMAL_DOUT_TADC] = field;
+++
+++	np = of_parse_phandle(dev->of_node, "airoha,chip-scu", 0);
+++	scu = of_iomap(np, 1);
+++	of_node_put(np);
+++	if (!scu)
+++		return -ENODEV;
+++	pdidr = FIELD_GET(EN7523_PDIDR_MASK, readl(scu + EN7523_PDIDR));
+++	iounmap(scu);
+++
+++	en7523_thermal_setup_adc(priv);
+++
+++	priv->init_temp = EN7523_INIT_TEMP_X10;
+++	priv->default_slope = pdidr == 2 ? EN7523_SLOPE_V2 : EN7523_SLOPE;
+++	efuse = FIELD_GET(EN7523_EFUSE_TEMP_OFFSET,
+++			  readl(base + EN7581_EFUSE_TEMP_OFFSET_REG));
+++	if (efuse)
+++		priv->default_offset = efuse;
+++	else
+++		priv->default_offset = pdidr == 2 ? EN7523_OFFSET_V2 : EN7523_OFFSET;
+++
+++	dev_info(dev, "chip version %u, offset %#x%s, ADC %#x\n", pdidr,
+++		 priv->default_offset, efuse ? "" : " (not calibrated)",
+++		 airoha_get_thermal_ADC(priv));
+++
+++	return 0;
+++}
+++
++ static int an7583_thermal_read_diode(struct airoha_thermal_priv *priv,
++ 				     int diode, int sensor_idx, int *val)
++ {
++@@ -925,6 +1054,14 @@
++ 	EN7581_TADC_CPU,
++ };
++ 
+++/* No trip points and no interrupt: the formula is not confirmed on hardware */
+++static const struct airoha_thermal_soc_data en7523_data = {
+++	.num_sensors = 1,
+++	.pllrg_protect = EN7523_SCU_THERMAL_PROTECT_KEY,
+++	.thdev_ops = &en7523_thdev_ops,
+++	.probe = &en7523_thermal_probe,
+++};
+++
++ static const struct airoha_thermal_soc_data en7581_data = {
++ 	.sensors = en7581_zone_sensors,
++ 	.num_sensors = EN7581_NUM_SENSOR,
++@@ -943,6 +1080,7 @@
++ };
++ 
++ static const struct of_device_id airoha_thermal_match[] = {
+++	{ .compatible = "airoha,en7523-thermal", .data = &en7523_data },
++ 	{ .compatible = "airoha,en7581-thermal", .data = &en7581_data },
++ 	{ .compatible = "airoha,an7583-chip-scu", .data = &an7583_data },
++ 	{},
++--- a/Documentation/devicetree/bindings/thermal/airoha,en7581-thermal.yaml
+++++ b/Documentation/devicetree/bindings/thermal/airoha,en7581-thermal.yaml
++@@ -11,7 +11,9 @@
++ 
++ properties:
++   compatible:
++-    const: airoha,en7581-thermal
+++    enum:
+++      - airoha,en7523-thermal
+++      - airoha,en7581-thermal
++ 
++   reg:
++     maxItems: 1
++--- a/Documentation/devicetree/bindings/clock/airoha,en7523-scu.yaml
+++++ b/Documentation/devicetree/bindings/clock/airoha,en7523-scu.yaml
++@@ -28,12 +28,16 @@
++ 
++ properties:
++   compatible:
++-    items:
++-      - enum:
++-          - airoha,an7583-scu
++-          - airoha,an7589-scu
++-          - airoha,en7523-scu
++-          - airoha,en7581-scu
+++    oneOf:
+++      - items:
+++          - enum:
+++              - airoha,an7583-scu
+++              - airoha,an7589-scu
+++              - airoha,en7523-scu
+++              - airoha,en7581-scu
+++      - items:
+++          - const: airoha,en7523-scu
+++          - const: syscon
++ 
++   reg:
++     items:
++@@ -119,7 +123,8 @@
++   - if:
++       properties:
++         compatible:
++-          const: airoha,en7523-scu
+++          contains:
+++            const: airoha,en7523-scu
++     then:
++       properties:
++         reg:

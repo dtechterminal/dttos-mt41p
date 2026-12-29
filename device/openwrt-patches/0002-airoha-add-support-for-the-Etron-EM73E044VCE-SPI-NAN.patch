@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sat, 26 Dec 2026 23:09:42 +0530
+Subject: [PATCH 2/9] airoha: add support for the Etron EM73E044VCE SPI NAND
+
+The flash chip of the GX Group MT41P. Without an entry for it the kernel
+finds no flash and no root file system. The layout of the ECC bytes comes
+from the stock kernel.
+
+Compiled, not run on a router yet.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ...35-mtd-spinand-etron-add-EM73E044VCE.patch | 71 +++++++++++++++++++
+ 1 file changed, 71 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/935-mtd-spinand-etron-add-EM73E044VCE.patch
+
+diff --git a/target/linux/airoha/patches-6.18/935-mtd-spinand-etron-add-EM73E044VCE.patch b/target/linux/airoha/patches-6.18/935-mtd-spinand-etron-add-EM73E044VCE.patch
+new file mode 100644
+index 0000000000..58a8a069bd
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/935-mtd-spinand-etron-add-EM73E044VCE.patch
+@@ -0,0 +1,71 @@
++Subject: [PATCH] mtd: spinand: etron: add EM73E044VCE
++
++The GX Group MT41P carries this 512 MiB chip (ID d5 3b): 2048 + 128 byte
++pages, 64 pages per block, 4096 blocks, 8 bits of ECC per 512 bytes. Its
++ECC bytes do not lie where those of the EM73D044VCx do, so it gets its own
++OOB layout, taken from the stock firmware of that router.
++
++Compiled for ARM. Not run on hardware yet.
++---
++--- a/drivers/mtd/nand/spi/etron.c
+++++ b/drivers/mtd/nand/spi/etron.c
++@@ -47,6 +47,31 @@
++ 	return 0;
++ }
++ 
+++static int em73e044vce_ooblayout_ecc(struct mtd_info *mtd, int section,
+++				     struct mtd_oob_region *oobregion)
+++{
+++	if (section > 3)
+++		return -ERANGE;
+++
+++	oobregion->offset = 4 + 18 * section;
+++	oobregion->length = 14;
+++
+++	return 0;
+++}
+++
+++static int em73e044vce_ooblayout_free(struct mtd_info *mtd, int section,
+++				      struct mtd_oob_region *oobregion)
+++{
+++	if (section > 3)
+++		return -ERANGE;
+++
+++	/* The first two bytes hold the bad block marker */
+++	oobregion->offset = section ? 18 * section : 2;
+++	oobregion->length = section ? 4 : 2;
+++
+++	return 0;
+++}
+++
++ static int etron_ecc_get_status(struct spinand_device *spinand, u8 status)
++ {
++ 	switch (status & STATUS_ECC_MASK) {
++@@ -73,6 +98,11 @@
++ 	.free = etron_ooblayout_free,
++ };
++ 
+++static const struct mtd_ooblayout_ops em73e044vce_ooblayout = {
+++	.ecc = em73e044vce_ooblayout_ecc,
+++	.free = em73e044vce_ooblayout_free,
+++};
+++
++ static const struct spinand_info etron_spinand_table[] = {
++ 	SPINAND_INFO("EM73D044VCx",
++ 		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x1f),
++@@ -84,6 +114,15 @@
++ 					      &update_cache_variants),
++ 		     SPINAND_HAS_QE_BIT,
++ 		     SPINAND_ECCINFO(&etron_ooblayout, etron_ecc_get_status)),
+++	SPINAND_INFO("EM73E044VCE",
+++		     SPINAND_ID(SPINAND_READID_METHOD_OPCODE_ADDR, 0x3b),
+++		     NAND_MEMORG(1, 2048, 128, 64, 4096, 80, 1, 1, 1),
+++		     NAND_ECCREQ(8, 512),
+++		     SPINAND_INFO_OP_VARIANTS(&read_cache_variants,
+++					      &write_cache_variants,
+++					      &update_cache_variants),
+++		     SPINAND_HAS_QE_BIT,
+++		     SPINAND_ECCINFO(&em73e044vce_ooblayout, etron_ecc_get_status)),
++ };
++ 
++ static const struct spinand_manufacturer_ops etron_spinand_manuf_ops = {
+-- 
+2.56.1
+

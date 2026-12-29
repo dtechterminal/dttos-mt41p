@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<symbol id="glyph" viewBox="0 0 32 32">
+<!-- the D of DTTOS, drawn for this router's image -->
+<path d="M9.500 8v16h5.500c5.500 0 8.500-3.300 8.500-8s-3-8-8.500-8z" fill="none" stroke="currentColor" stroke-width="3.400" stroke-linejoin="round"/>
+</symbol>
+<symbol id="mark" viewBox="0 0 32 32">
+<rect width="32" height="32" rx="8" fill="#005aff"/>
+<use href="#glyph" color="#fff"/>
+</symbol>
+<use href="#mark"/>
+</svg>

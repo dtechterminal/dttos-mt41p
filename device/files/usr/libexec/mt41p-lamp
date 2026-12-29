@@ -1,0 +1,40 @@
+#!/bin/sh
+# The lamp, as in the stock firmware: white (red, green and blue together) with
+# an Internet connection, red without one. OpenWrt itself does the rest: amber
+# while the router starts or is upgraded, then red (aliases in the device tree).
+# A colour that a "led" section in /etc/config/system configures is left alone.
+#
+#   mt41p-lamp       look every 5 s
+#   mt41p-lamp off   lamp off, once
+
+LEDS=${LAMP_LEDS:-/sys/class/leds}
+STEP=${LAMP_STEP:-5}
+CLAIMED=" $(uci -q show system | sed -n "s/.*\.sysfs='\(.*\)'$/\1/p" | tr '\n' ' ') "
+
+lamp() { # lamp <red> <green> <blue>, each 0 or 1
+	local c
+	for c in red green blue; do
+		case "$CLAIMED" in
+		*" $c:status "*) ;;
+		*)
+			echo none >"$LEDS/$c:status/trigger"
+			echo "$1" >"$LEDS/$c:status/brightness"
+			;;
+		esac
+		shift
+	done
+}
+
+online() { [ -n "$(ip -4 route show default 2>/dev/null)$(ip -6 route show default 2>/dev/null)" ]; }
+
+[ "$1" != off ] || { lamp 0 0 0; exit 0; }
+
+was=
+while :; do
+	if online; then now=white; else now=red; fi
+	if [ "$now" != "$was" ]; then
+		if [ "$now" = white ]; then lamp 1 1 1; else lamp 1 0 0; fi
+		was=$now
+	fi
+	sleep "$STEP" || exit 1
+done

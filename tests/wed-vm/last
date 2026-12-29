@@ -1,0 +1,55 @@
+#!/bin/sh /etc/rc.common
+# For tests/wed-vm.sh, second run: the image started as on the router, with procd and
+# /etc/init.d/boot, and one module more (test-event.ko) that says like mt7915e in its
+# probe that the chip is lost. This runs last and looks at what has become of it.
+START=99
+
+is() { if [ "$2" = "$3" ]; then echo "= OK $1"; else echo "= FAIL $1: '$3', wanted '$2'"; fi; }
+S=/etc/init.d/mt41p-wed
+P=/sys/module/airoha_wed/parameters/chip_lost
+files() { echo "$(cat /etc/mt41p-wed) $(cat /etc/mt41p-wed-flows) $(cat /sys/module/airoha_eth/parameters/ppe_wifi)"; }
+option() { grep -c 'mt7915e wed_enable=1' /etc/modules.conf; }
+lines() { cat /etc/mt41p-wed.log 2>/dev/null | grep -c 'WED switched off: the WiFi chip'; }
+# wait_for <text> <command>: up to a minute
+wait_for() { local n=0; while [ "$("$2")" != "$1" ] && [ $n -lt 60 ]; do sleep 1; n=$((n + 1)); done; }
+
+look() {
+	echo 1 >/proc/sys/kernel/printk
+	echo
+	echo "= START $(uname -r)"
+	is "procd is the first process" procd "$(cat /proc/1/comm)"
+	is "the WED was on in this start" "1 1" "$([ -d /sys/module/airoha_wed ] && echo 1) $(grep -c 'wed_enable=1' /etc/before)"
+	is "the event came while /etc/init.d/boot loaded the modules" 1 "$([ -d /sys/module/test_event ] && echo 1)"
+	wait_for "off off N" files
+	is "a chip lost in the start: the WED is off for the next start, flows are off now" "off off N" "$(files)"
+	is "WiFi starts without the WED then" 0 "$(option)"
+	is "the reason is written down, once" 1 "$(lines)"
+	is "no mark is left that looks like a hang" "" "$(ls /etc/mt41p-wed.running 2>/dev/null)"
+
+	# another event of the same kind of device
+	echo on >/etc/mt41p-wed
+	rmmod test-event
+	insmod /t/test-event.ko chip=fine
+	sleep 5
+	is "another event of a PCI device changes nothing" "on 1" "$(cat /etc/mt41p-wed) $(lines)"
+
+	# the event was missed, and the driver knows
+	is "the WED driver says that no chip was lost" N "$(cat $P)"
+	is "nobody can write there" "-r--r--r--" "$(ls -l $P | cut -c1-10)"
+	: >/etc/mt41p-wed.running
+	$S shutdown
+	is "a shutdown leaves the WED on" "on 1" "$(cat /etc/mt41p-wed) $(lines)"
+	rmmod airoha-wed
+	insmod "$(find /lib/modules -name airoha-wed.ko)" chip_lost=1
+	is "and with a lost chip" Y "$(cat $P)"
+	: >/etc/mt41p-wed.running
+	$S shutdown
+	is "a shutdown switches it off" "off 2" "$(cat /etc/mt41p-wed) $(lines)"
+	dmesg | grep -E 'WARNING|BUG|Oops|Unable|disagrees|nknown symbol' && echo "= FAIL the kernel complained" || echo "= OK the kernel does not complain"
+	echo "= END"
+}
+boot() {
+	look >/dev/ttyS0 2>&1
+	sleep 5
+	poweroff -f
+}

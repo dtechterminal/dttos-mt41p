@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Mon, 28 Dec 2026 19:40:00 +0530
+Subject: [PATCH] airoha: en7523: hardware NAT with VLAN tags as stock has them
+
+With a provider that wants a VLAN tag, the hardware got the tag for the switch
+without bit 15, and two VLAN tags the wrong way round. Compared with what the
+stock hw_nat.ko writes, run on a PC (tests/hwnat-stock.py).
+
+Connections to WiFi clients get the same entries as before, whatever tags the
+provider wants (tests/hwnat-ppe).
+
+Not tried on the router.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ ...7523-VLAN-tags-in-the-PPE-like-stock.patch | 73 +++++++++++++++++++
+ 1 file changed, 73 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/948-01-net-airoha-en7523-VLAN-tags-in-the-PPE-like-stock.patch
+
+diff --git a/target/linux/airoha/patches-6.18/948-01-net-airoha-en7523-VLAN-tags-in-the-PPE-like-stock.patch b/target/linux/airoha/patches-6.18/948-01-net-airoha-en7523-VLAN-tags-in-the-PPE-like-stock.patch
+new file mode 100644
+index 0000000..85434db
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/948-01-net-airoha-en7523-VLAN-tags-in-the-PPE-like-stock.patch
+@@ -0,0 +1,73 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Mon, 28 Dec 2026 19:40:00 +0530
++Subject: [PATCH] net: airoha: en7523: VLAN tags in the PPE as the stock firmware has them
++
++For a flow that leaves with a VLAN tag, three fields of the entry differed from
++what the hw_nat.ko of the GX Group MT41P writes. They are now the same. Its
++function for this was run on a PC for the same flows, 14 entries.
++
++ - The VPM bits hold the kind of the outer tag (1: 0x8100, 2: 0x88a8). The
++   driver put the number of tags there, so with two tags the outer one was to
++   become an 802.1ad tag.
++ - vlan1 is the outer tag and vlan2 the inner one. The flow table counts from
++   the inside, so the two were the wrong way round.
++ - The tag for the switch has bit 15 set with a VLAN tag too. The stock Ethernet
++   driver and our own do the same for the frames of the CPU.
++
++One VLAN tag on a port without the switch was right before. Nothing changes for
++other chips, nor for flows to a WiFi station: there the type field names the
++station, and a flow with a tag towards a station is refused before. Not run on
++hardware yet.
++---
++ drivers/net/ethernet/airoha/airoha_ppe.c |   19 ++++++++++++++++---
++ 1 file changed, 16 insertions(+), 3 deletions(-)
++
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -574,15 +574,21 @@ static int airoha_ppe_foe_entry_prepare(
++ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
++ 	int wlan_etype = -EINVAL, dsa_port = airoha_get_dsa_port(&netdev);
++ 	struct airoha_foe_mac_info_common *l2;
++-	u8 smac_id = 0xf;
+++	u8 smac_id = 0xf, vpm = data->vlan.num;
++ 
++ 	memset(hwe, 0, sizeof(*hwe));
++ 
+++	/* The EN7523 takes the kind of the outer tag here: 1 is 802.1Q, 2 is
+++	 * 802.1ad. The flow table offers only the first.
+++	 */
+++	if (airoha_is(eth, en7523) && vpm)
+++		vpm = 1;
+++
++ 	val = FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE, AIROHA_FOE_STATE_BIND) |
++ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PACKET_TYPE, type) |
++ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_UDP, l4proto == IPPROTO_UDP) |
++ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VLAN_LAYER, data->vlan.num) |
++-	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, data->vlan.num) |
+++	      FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, vpm) |
++ 	      FIELD_PREP(AIROHA_FOE_IB1_BIND_PPPOE, data->pppoe.num) |
++ 	      AIROHA_FOE_IB1_BIND_TTL;
++ 	hwe->ib1 = val;
++@@ -714,13 +720,20 @@ static int airoha_ppe_foe_entry_prepare(
++ 		l2->vlan1 = data->vlan.hdr[0].id;
++ 		if (data->vlan.num == 2)
++ 			l2->vlan2 = data->vlan.hdr[1].id;
+++		/* On the EN7523 vlan1 is the outer tag, the one pushed last */
+++		if (data->vlan.num == 2 && airoha_is(eth, en7523))
+++			swap(l2->vlan1, l2->vlan2);
++ 	}
++ 
++ 	if (wlan_etype >= 0) {
++ 		l2->etype = wlan_etype;
++ 	} else if (dsa_port >= 0) {
++ 		l2->etype = BIT(dsa_port);
++-		l2->etype |= !data->vlan.num ? BIT(15) : 0;
+++		/* The EN7523 wants bit 15 with a VLAN tag as well, for the
+++		 * frames of the CPU too, see airoha_dev_xmit()
+++		 */
+++		if (!data->vlan.num || airoha_is(eth, en7523))
+++			l2->etype |= BIT(15);
++ 	} else if (data->pppoe.num) {
++ 		l2->etype = ETH_P_PPP_SES;
++ 	}
+-- 
+2.56.1
+

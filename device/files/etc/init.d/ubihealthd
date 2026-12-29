@@ -1,0 +1,4 @@
+#!/bin/sh /etc/rc.common
+# Does nothing. The one of ubi-utils starts ubihealthd, which reads through the
+# whole flash to have UBI move blocks. Our kernel moves none (patch 940).
+# Its settings are in every backup, so an empty file of settings is not enough.

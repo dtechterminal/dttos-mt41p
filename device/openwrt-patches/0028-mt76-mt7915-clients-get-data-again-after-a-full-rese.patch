@@ -1,0 +1,239 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 18:00:00 +0530
+Subject: [PATCH] mt76: mt7915: clients get data again after a full reset
+
+After a full reset of the WiFi chip the clients stayed connected but got no more
+data. The chip counts the packet numbers of the encryption by itself, and began
+with 0 again while the keys stayed the same. A client drops such frames as old ones.
+
+Now the chip goes on with a number that is higher than any used before. No client
+has to join again. Nothing changes for normal joining, for an open network, and for
+a small reset.
+
+This is a fault of mt76 itself, by reading also with an MT7915 or MT7986, and
+without a WED. The patch stands alone and works with and without the others.
+
+The fault was seen on the router on 2026-12-27, also with the mt76 of OpenWrt. With
+this patch, on the same day and without a WED, four of four full resets went well,
+three of them in the middle of a download: the phone stayed connected and the checksums
+were right.
+
+Changed after that: mt76 no longer waits for the answer to this command. A firmware that
+does not give one would have led from one full reset to the next without end. Shown on a
+PC (tests/wed-stations of dttos-mt41p), not tried on the router.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ...he-packet-numbers-after-a-full-reset.patch | 199 ++++++++++++++++++
+ 1 file changed, 199 insertions(+)
+ create mode 100644 package/kernel/mt76/patches/117-wifi-mt76-mt7915-go-on-with-the-packet-numbers-after-a-full-reset.patch
+
+diff --git a/package/kernel/mt76/patches/117-wifi-mt76-mt7915-go-on-with-the-packet-numbers-after-a-full-reset.patch b/package/kernel/mt76/patches/117-wifi-mt76-mt7915-go-on-with-the-packet-numbers-after-a-full-reset.patch
+new file mode 100644
+index 0000000..722f8c9
+--- /dev/null
++++ b/package/kernel/mt76/patches/117-wifi-mt76-mt7915-go-on-with-the-packet-numbers-after-a-full-reset.patch
+@@ -0,0 +1,199 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 18:00:00 +0530
++Subject: [PATCH] wifi: mt76: mt7915: go on with the packet numbers after a full
++ reset
++
++The chip counts the packet numbers (PN) of its keys by itself, one in the record of
++each station and one for the broadcasts of each network. A full reset loads the
++firmware anew, and the records are gone. mac80211 then sets the same keys again,
++but nobody tells the chip where it was. It begins with 0, and
++- a station drops all it gets as replayed, until the PN is above the last one it
++  has seen. It still acknowledges the frames, so mt76 and hostapd see nothing, and
++  the station stays without data until it joins again,
++- the same PN is used twice with one key. With CCMP and GCMP that must never happen.
++
++mac80211 does not know the PN, since it leaves the counting to the chip, and after
++a crash the firmware cannot be asked. So go on above any PN that can have been used:
++the time since the start of the kernel, times 2^21 per second. No key is older than
++the kernel, and one record does not send 2^20 frames in a second. The PN goes into
++key->tx_pn of each key that the chip counts. When mac80211 sets such a key again,
++mt7915_mcu_set_wtbl_pn() gives the chip this number. If that cannot be sent the key
++counts as refused, and mac80211 encrypts by itself and goes on from the same number.
++
++Nobody waits for the answer. There is no status in it, and mt76 takes a missing one
++for a firmware that hangs and starts a full reset, which would come here again, and so
++on without end. The next command that does wait finds a firmware that hangs. The other
++use of mt7915_mcu_set_wtbl_pn(), for WED version 2, waits as before.
++
++A new key has no PN there. It gets no command more than before, and starts with 0.
++The keys for protected broadcasts of management (BIP) are left alone: mac80211
++counts for those, and they share the record with the group key. A small reset
++keeps the records and does not come here. The 48 bits last for four years since
++the start of the router. A reset after that ends as before.
++
++This is a fault of mt76 itself, with and without a WED.
++
++Seen on the router on 2026-12-27, also with the mt76 of OpenWrt: after a full
++reset a phone with much data before it stayed listed and got no data for 75
++seconds. With this patch, on the same day, without a WED: four full resets, three of
++them in the middle of a download of 900 MB. The phone stayed connected, the downloads
++went on, and the checksums were right. The patch waited for the answer then. Nobody has
++read the PN in the chip or in the air.
++
++That one reset does not lead to the next was shown with the functions of mt76 on a PC
++(tests/wed-stations of dttos-mt41p), not on the router.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ mt7915/mac.c    | 76 +++++++++++++++++++++++++++++++++++++++++++++++++++++++++
++ mt7915/main.c   |  4 ++-
++ mt7915/mcu.c    |  4 +--
++ mt7915/mt7915.h |  4 ++-
++ 4 files changed, 84 insertions(+), 4 deletions(-)
++
++--- a/mt7915/mac.c
+++++ b/mt7915/mac.c
++@@ -1498,6 +1498,79 @@ mt7915_mac_reset_cntdwn_iter(void *priv, u8 *mac, struct ieee80211_vif *vif)
++ 	mt76_cntdwn_reset(&mvif->cntdwn);
++ }
++ 
+++/* The chip counts the packet numbers (PN) of its keys by itself. A reload of the
+++ * firmware clears them, and the last ones are lost. Counting from 0 again would
+++ * use a PN twice with one key, and the stations drop such frames as replayed.
+++ * So go on above any PN that can have been used: no key is older than the
+++ * kernel, and one record does not send 2^20 frames in a second. 48 bits are
+++ * enough for four years that way.
+++ */
+++#define MT7915_PN_PER_SEC		BIT_ULL(21)
+++
+++/* For BIP mac80211 counts, and its keys share the record of the group key. */
+++static bool
+++mt7915_mac_key_pn_in_chip(struct ieee80211_key_conf *key)
+++{
+++	switch (key->cipher) {
+++	case WLAN_CIPHER_SUITE_TKIP:
+++	case WLAN_CIPHER_SUITE_CCMP:
+++	case WLAN_CIPHER_SUITE_CCMP_256:
+++	case WLAN_CIPHER_SUITE_GCMP:
+++	case WLAN_CIPHER_SUITE_GCMP_256:
+++		return true;
+++	default:
+++		return false;
+++	}
+++}
+++
+++static void
+++mt7915_mac_reset_key_pn_iter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+++			     struct ieee80211_sta *sta,
+++			     struct ieee80211_key_conf *key, void *data)
+++{
+++	u64 pn = *(u64 *)data;
+++
+++	/* tx_pn: where it went on after the last full reset */
+++	if (mt7915_mac_key_pn_in_chip(key))
+++		atomic64_set(&key->tx_pn,
+++			     max_t(u64, pn, atomic64_read(&key->tx_pn)) +
+++			     MT7915_PN_PER_SEC);
+++}
+++
+++static void
+++mt7915_mac_reset_key_pn(struct mt7915_dev *dev)
+++{
+++	struct mt76_phy *ext_phy = dev->mt76.phys[MT_BAND1];
+++	u64 pn = ktime_get_boottime_seconds() * MT7915_PN_PER_SEC;
+++
+++	rcu_read_lock();
+++	ieee80211_iter_keys_rcu(mt76_hw(dev), NULL,
+++				mt7915_mac_reset_key_pn_iter, &pn);
+++	if (ext_phy)
+++		ieee80211_iter_keys_rcu(ext_phy->hw, NULL,
+++					mt7915_mac_reset_key_pn_iter, &pn);
+++	rcu_read_unlock();
+++}
+++
+++/* A new key has no PN here and starts with 0 in the chip. One that was in use
+++ * before a full reset, or in software, goes on. When the command cannot be sent
+++ * mac80211 encrypts by itself, with the same PN.
+++ *
+++ * Do not wait for the answer. It has no status in it, and a missing one asks for a
+++ * full reset. That one comes here again, and so on without end. The next command that
+++ * does wait finds a firmware that hangs.
+++ */
+++int mt7915_mac_restore_key_pn(struct mt7915_dev *dev, struct mt76_wcid *wcid,
+++			      struct ieee80211_key_conf *key)
+++{
+++	u64 pn = atomic64_read(&key->tx_pn);
+++
+++	if (!pn || !mt7915_mac_key_pn_in_chip(key))
+++		return 0;
+++
+++	return mt7915_mcu_set_wtbl_pn(dev, wcid, pn, false);
+++}
+++
++ static void
++ mt7915_mac_full_reset(struct mt7915_dev *dev)
++ {
++@@ -1555,6 +1628,9 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
++ 	if (dev->rdd2_phy)
++ 		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
++ 
+++	/* mac80211 sets the same keys again */
+++	mt7915_mac_reset_key_pn(dev);
+++
++ 	dev->phy.omac_mask = 0;
++ 	if (phy2)
++ 		phy2->omac_mask = 0;
++--- a/mt7915/main.c
+++++ b/mt7915/main.c
++@@ -581,6 +581,8 @@ static int __mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
++ 	err = mt76_connac_mcu_add_key(&dev->mt76, vif, NULL,
++ 				      key, MCU_EXT_CMD(STA_REC_UPDATE),
++ 				      &msta->wcid, cmd);
+++	if (!err)
+++		err = mt7915_mac_restore_key_pn(dev, wcid, key);
++ out:
++ 	mutex_unlock(&dev->mt76.mutex);
++ 
++@@ -1734,7 +1736,7 @@ static int mt7915_sta_wds_entry_add(struct ieee80211_hw *hw,
++ 	if (ret)
++ 		return ret;
++ 
++-	ret = mt7915_mcu_set_wtbl_pn(dev, wcid, pn + MT7915_WDS_PN_MARGIN);
+++	ret = mt7915_mcu_set_wtbl_pn(dev, wcid, pn + MT7915_WDS_PN_MARGIN, true);
++ 	if (ret)
++ 		return ret;
++ 
++--- a/mt7915/mcu.c
+++++ b/mt7915/mcu.c
++@@ -1735,7 +1735,7 @@ out:
++ }
++ 
++ int mt7915_mcu_set_wtbl_pn(struct mt7915_dev *dev, struct mt76_wcid *wcid,
++-			   u64 pn)
+++			   u64 pn, bool wait)
++ {
++ 	struct sk_buff *skb;
++ 
++@@ -1744,7 +1744,7 @@ int mt7915_mcu_set_wtbl_pn(struct mt7915_dev *dev, struct mt76_wcid *wcid,
++ 		return PTR_ERR(skb);
++ 
++ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
++-				     MCU_EXT_CMD(WTBL_UPDATE), true);
+++				     MCU_EXT_CMD(WTBL_UPDATE), wait);
++ }
++ 
++ static int
++--- a/mt7915/mt7915.h
+++++ b/mt7915/mt7915.h
++@@ -592,7 +592,9 @@ int mt7915_mcu_set_wtbl_rx(struct mt7915_dev *dev, struct mt76_wcid *wcid,
++ int mt7915_mcu_get_wtbl_pn(struct mt7915_dev *dev, struct mt76_wcid *wcid,
++ 			   u64 *pn);
++ int mt7915_mcu_set_wtbl_pn(struct mt7915_dev *dev, struct mt76_wcid *wcid,
++-			   u64 pn);
+++			   u64 pn, bool wait);
+++int mt7915_mac_restore_key_pn(struct mt7915_dev *dev, struct mt76_wcid *wcid,
+++			      struct ieee80211_key_conf *key);
++ int mt7915_set_channel(struct mt76_phy *mphy);
++ int mt7915_mcu_set_chan_info(struct mt7915_phy *phy, int cmd);
++ int mt7915_mcu_set_tx(struct mt7915_dev *dev, struct ieee80211_vif *vif);
+-- 
+2.56.1
+

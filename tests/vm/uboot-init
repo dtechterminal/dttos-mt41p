@@ -1,0 +1,29 @@
+#!/bin/sh
+# The first program of the virtual router when it plays U-Boot: runs the script
+# out of the saved environment that picks the bank, says what is on the flash,
+# and restarts. /vm/uboot-script is the part of tests/bank-model-box.sh that does
+# it. With "vm=look" it only looks, and changes nothing.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc
+mount -t sysfs sys /sys
+mount -t tmpfs tmp /tmp
+mkdir -p /tmp/lock
+echo 1 >/proc/sys/kernel/printk
+bug() { echo "VM BUG $*" >/dev/console; }
+. /vm/uboot-script
+if grep -q vm=job /proc/cmdline; then
+	tr -d '\000' </dev/vdb >/tmp/job
+	. /tmp/job
+fi
+bank=0
+grep -q vm=look /proc/cmdline || bank=$(uboot)
+for dir in /sys/class/ubi/ubi0_*; do
+	echo "VM volume ${dir##*_} $(cat $dir/name) $(cat $dir/data_bytes) $(cat /dev/${dir##*/} 2>/dev/null | sha256sum | cut -c1-16)"
+	[ "$(cat $dir/upd_marker)" = 0 ] || echo "VM marked ${dir##*_}"
+done
+uboot_env
+echo "VM flags $(uget active_image)/$(uget new_image)/$(uget boot_try) $(uget mt41p_start)"
+echo "VM bank $bank"
+sleep 1
+echo b >/proc/sysrq-trigger
+sleep 60

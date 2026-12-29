@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sat, 26 Dec 2026 23:09:42 +0530
+Subject: [PATCH 5/9] airoha: en7523: add Ethernet nodes and complete the
+ kernel config
+
+Device tree: the frame engine with the port to the built-in switch, and the
+switch with four LAN ports, both disabled by default. Registers and
+interrupts follow the vendor tree, the node layout follows Matheus Sampaio
+Queiroga's work in OpenWrt pull request 20104. The fibre side is not
+described on purpose.
+
+Kernel config: the switch driver, reading calibration from UBI volumes, and a
+crash log in RAM. Options of
+the AN7581 and AN7583 that had no answer are off: the build stopped at
+them. USB and SCSI are no longer built in. No device tree here uses them,
+and without them the kernel fits the boot volume of the MT41P.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ target/linux/airoha/dts/en7523.dtsi    | 124 +++++++++++++++++++++++++
+ target/linux/airoha/en7523/config-6.18 |  32 +++++--
+ 2 files changed, 146 insertions(+), 10 deletions(-)
+
+diff --git a/target/linux/airoha/dts/en7523.dtsi b/target/linux/airoha/dts/en7523.dtsi
+index 98c902f6f9..25195a26db 100644
+--- a/target/linux/airoha/dts/en7523.dtsi
++++ b/target/linux/airoha/dts/en7523.dtsi
+@@ -223,4 +223,128 @@
+ 			spi-rx-bus-width = <2>;
+ 		};
+ 	};
++
++	/*
++	 * Registers and interrupts follow the vendor tree, the node layout
++	 * follows Matheus Sampaio Queiroga's work in OpenWrt pull request
++	 * 20104. Only GDM1, the port to the built-in switch, is described.
++	 */
++	eth: ethernet@1fb50000 {
++		compatible = "airoha,en7523-eth";
++		reg = <0x1fb50000 0x2600>,
++		      <0x1fb54000 0x2000>,
++		      <0x1fb56000 0x2000>,
++		      <0x1fbf9000 0x84>;
++		reg-names = "fe", "qdma0", "qdma1", "gdmp";
++
++		resets = <&scu EN7523_FE_RST>,
++			 <&scu EN7523_FE_PDMA_RST>,
++			 <&scu EN7523_FE_QDMA_RST>,
++			 <&scu EN7523_DUAL_HSI0_MAC_RST>,
++			 <&scu EN7523_DUAL_HSI1_MAC_RST>,
++			 <&scu EN7523_HSI_MAC_RST>;
++		reset-names = "fe", "pdma", "qdma",
++			      "hsi0-mac", "hsi1-mac", "hsi-mac";
++
++		/* the driver takes entries 0, 1 (QDMA0) and 4, 5 (QDMA1) */
++		interrupts = <GIC_SPI 37 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 55 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 56 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 57 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 58 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 59 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 60 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 49 IRQ_TYPE_LEVEL_HIGH>,
++			     <GIC_SPI 64 IRQ_TYPE_LEVEL_HIGH>;
++
++		#address-cells = <1>;
++		#size-cells = <0>;
++		status = "disabled";
++
++		gdm1: ethernet@1 {
++			compatible = "airoha,eth-mac";
++			reg = <1>;
++			phy-mode = "internal";
++
++			fixed-link {
++				speed = <10000>;
++				full-duplex;
++				pause;
++			};
++		};
++	};
++
++	switch: switch@1fb58000 {
++		compatible = "airoha,en7523-switch";
++		reg = <0x1fb58000 0x8000>;
++		resets = <&scu EN7523_GSW_RST>;
++		status = "disabled";
++
++		ports {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			gsw_port1: port@1 {
++				reg = <1>;
++				phy-mode = "internal";
++				phy-handle = <&gsw_phy1>;
++			};
++
++			gsw_port2: port@2 {
++				reg = <2>;
++				phy-mode = "internal";
++				phy-handle = <&gsw_phy2>;
++			};
++
++			gsw_port3: port@3 {
++				reg = <3>;
++				phy-mode = "internal";
++				phy-handle = <&gsw_phy3>;
++			};
++
++			gsw_port4: port@4 {
++				reg = <4>;
++				phy-mode = "internal";
++				phy-handle = <&gsw_phy4>;
++			};
++
++			gsw_port6: port@6 {
++				reg = <6>;
++				ethernet = <&gdm1>;
++				phy-mode = "internal";
++
++				fixed-link {
++					speed = <10000>;
++					full-duplex;
++					pause;
++				};
++			};
++		};
++
++		mdio {
++			#address-cells = <1>;
++			#size-cells = <0>;
++
++			gsw_phy1: ethernet-phy@9 {
++				reg = <9>;
++				phy-mode = "internal";
++			};
++
++			gsw_phy2: ethernet-phy@a {
++				reg = <10>;
++				phy-mode = "internal";
++			};
++
++			gsw_phy3: ethernet-phy@b {
++				reg = <11>;
++				phy-mode = "internal";
++			};
++
++			gsw_phy4: ethernet-phy@c {
++				reg = <12>;
++				phy-mode = "internal";
++			};
++		};
++	};
+ };
+diff --git a/target/linux/airoha/en7523/config-6.18 b/target/linux/airoha/en7523/config-6.18
+index 269e8ed3f6..2c63a28339 100644
+--- a/target/linux/airoha/en7523/config-6.18
++++ b/target/linux/airoha/en7523/config-6.18
+@@ -1,4 +1,5 @@
+ CONFIG_AIROHA_CPU_PM_DOMAIN=y
++# CONFIG_AIROHA_THERMAL is not set
+ CONFIG_AIROHA_WATCHDOG=y
+ CONFIG_ALIGNMENT_TRAP=y
+ CONFIG_ARCH_32BIT_OFF_T=y
+@@ -41,7 +42,6 @@ CONFIG_ARM_VIRT_EXT=y
+ CONFIG_ATAGS=y
+ CONFIG_AUTO_ZRELADDR=y
+ CONFIG_BINFMT_FLAT_ARGVP_ENVP_ON_STACK=y
+-CONFIG_BLK_DEV_SD=y
+ CONFIG_BLK_MQ_PCI=y
+ CONFIG_BLK_PM=y
+ CONFIG_BSD_PROCESS_ACCT=y
+@@ -136,6 +136,7 @@ CONFIG_GPIOLIB_IRQCHIP=y
+ CONFIG_GPIO_CDEV=y
+ CONFIG_GPIO_EN7523=y
+ CONFIG_GPIO_GENERIC=y
++CONFIG_GRO_CELLS=y
+ # CONFIG_HARDEN_BRANCH_HISTORY is not set
+ # CONFIG_HARDEN_BRANCH_PREDICTOR is not set
+ CONFIG_HARDIRQS_SW_RESEND=y
+@@ -189,6 +190,7 @@ CONFIG_MTD_SPLIT_FIT_FW=y
+ CONFIG_MTD_UBI=y
+ CONFIG_MTD_UBI_BEB_LIMIT=20
+ CONFIG_MTD_UBI_BLOCK=y
++CONFIG_MTD_UBI_NVMEM=y
+ CONFIG_MTD_UBI_WL_THRESHOLD=4096
+ CONFIG_MUTEX_SPIN_ON_OWNER=y
+ CONFIG_NEED_DMA_MAP_STATE=y
+@@ -196,6 +198,11 @@ CONFIG_NEED_SRCU_NMI_SAFE=y
+ CONFIG_NET_AIROHA=y
+ # CONFIG_NET_AIROHA_FLOW_STATS is not set
+ CONFIG_NET_AIROHA_NPU=y
++CONFIG_NET_DSA=y
++CONFIG_NET_DSA_MT7530=y
++# CONFIG_NET_DSA_MT7530_MDIO is not set
++CONFIG_NET_DSA_MT7530_MMIO=y
++CONFIG_NET_DSA_TAG_MTK=y
+ CONFIG_NET_EGRESS=y
+ CONFIG_NET_FLOW_LIMIT=y
+ CONFIG_NET_INGRESS=y
+@@ -208,7 +215,9 @@ CONFIG_NO_HZ_COMMON=y
+ CONFIG_NO_HZ_IDLE=y
+ CONFIG_NR_CPUS=2
+ CONFIG_NVMEM=y
++# CONFIG_NVMEM_AIROHA_SMC_EFUSES is not set
+ CONFIG_NVMEM_LAYOUTS=y
++# CONFIG_NVMEM_LAYOUT_U_BOOT_ENV is not set
+ CONFIG_NVMEM_SYSFS=y
+ CONFIG_OF=y
+ CONFIG_OF_ADDRESS=y
+@@ -243,7 +252,11 @@ CONFIG_PERF_USE_VMALLOC=y
+ CONFIG_PGTABLE_LEVELS=2
+ CONFIG_PHYLIB=y
+ CONFIG_PHYLIB_LEDS=y
+-CONFIG_PHY_AIROHA_PCIE=y
++CONFIG_PHYLINK=y
++# CONFIG_PHY_AIROHA_AN7581_PCIE is not set
++# CONFIG_PHY_AIROHA_AN7581_USB is not set
++# CONFIG_PHY_AIROHA_AN7583_PCIE is not set
++# CONFIG_PHY_AIROHA_AN7583_USB is not set
+ CONFIG_PINCTRL=y
+ CONFIG_PINCTRL_AIROHA=y
+ # CONFIG_PINCTRL_AIROHA_AN7563 is not set
+@@ -255,6 +268,9 @@ CONFIG_PINCTRL_AIROHA_EN7523=y
+ CONFIG_PM=y
+ CONFIG_PM_CLK=y
+ CONFIG_PREEMPT_NONE_BUILD=y
++CONFIG_PSTORE=y
++CONFIG_PSTORE_CONSOLE=y
++CONFIG_PSTORE_RAM=y
+ CONFIG_PTP_1588_CLOCK_OPTIONAL=y
+ CONFIG_PWM=y
+ # CONFIG_PWM_AIROHA is not set
+@@ -262,22 +278,22 @@ CONFIG_PWM_SYSFS=y
+ CONFIG_RANDSTRUCT_NONE=y
+ CONFIG_RAS=y
+ CONFIG_RATIONAL=y
++CONFIG_REED_SOLOMON=y
++CONFIG_REED_SOLOMON_DEC8=y
++CONFIG_REED_SOLOMON_ENC8=y
+ CONFIG_REGMAP=y
++CONFIG_REGMAP_IRQ=y
+ CONFIG_REGMAP_MMIO=y
+ CONFIG_RESET_CONTROLLER=y
+ CONFIG_RFS_ACCEL=y
+ CONFIG_RPS=y
+ CONFIG_RWSEM_SPIN_ON_OWNER=y
+-CONFIG_SCSI=y
+-CONFIG_SCSI_COMMON=y
+ CONFIG_SERIAL_8250_AIROHA=y
+ CONFIG_SERIAL_8250_EXTENDED=y
+ CONFIG_SERIAL_8250_FSL=y
+ # CONFIG_SERIAL_8250_SHARE_IRQ is not set
+ CONFIG_SERIAL_MCTRL_GPIO=y
+ CONFIG_SERIAL_OF_PLATFORM=y
+-CONFIG_SGL_ALLOC=y
+-CONFIG_SG_POOL=y
+ CONFIG_SMP=y
+ CONFIG_SMP_ON_UP=y
+ CONFIG_SOCK_RX_QUEUE_MAPPING=y
+@@ -302,11 +318,7 @@ CONFIG_TREE_SRCU=y
+ CONFIG_UBIFS_FS=y
+ CONFIG_UNCOMPRESS_INCLUDE="debug/uncompress.h"
+ CONFIG_UNWINDER_ARM=y
+-CONFIG_USB=y
+-CONFIG_USB_COMMON=y
+ CONFIG_USB_SUPPORT=y
+-CONFIG_USB_XHCI_HCD=y
+-# CONFIG_USB_XHCI_PLATFORM is not set
+ CONFIG_USE_OF=y
+ # CONFIG_VFP is not set
+ CONFIG_WATCHDOG_CORE=y
+-- 
+2.56.1
+

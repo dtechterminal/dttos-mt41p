@@ -1,0 +1,184 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 12:00:00 +0530
+Subject: [PATCH] airoha: hardware NAT: end the flows of a firewall that was
+ reloaded
+
+After a firewall reload the hardware went on with the connections of before for
+as long as packets came, and the kernel no longer knew of them: rules that were
+just loaded did not count for them, and an address and port of the NAT could
+belong to two connections. This was so for connections by wire, too.
+
+Now the driver takes the connections out of the hardware when the firewall takes
+its table away. The next packets go through the CPU, and the connections come
+back into the hardware by themselves.
+
+The patch stands alone. It does not need the ones for WiFi, and the driver for
+the WED uses its function if it is there.
+
+Tested on a PC only (tests/hwnat-ppe of dttos-mt41p). Not tried on a router.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ...flows-of-a-flow-table-that-goes-away.patch | 149 ++++++++++++++++++
+ 1 file changed, 149 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/942-net-airoha-end-the-flows-of-a-flow-table-that-goes-away.patch
+
+diff --git a/target/linux/airoha/patches-6.18/942-net-airoha-end-the-flows-of-a-flow-table-that-goes-away.patch b/target/linux/airoha/patches-6.18/942-net-airoha-end-the-flows-of-a-flow-table-that-goes-away.patch
+new file mode 100644
+index 0000000..2ab82ed
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/942-net-airoha-end-the-flows-of-a-flow-table-that-goes-away.patch
+@@ -0,0 +1,149 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 12:00:00 +0530
++Subject: [PATCH] net: airoha: end the flows of a flow table that goes away
++
++A firewall reload makes a new flow table and frees the old one. The kernel first
++takes the way to the driver out of the old table (FLOW_BLOCK_UNBIND) and only
++then ends its flows, so the driver never hears that they have ended. The hardware
++went on with them for as long as packets came: past the rules that were just
++loaded, and with an address and port of the NAT that the kernel may give to
++another connection by then.
++
++So take out the flows when the last user of a block is gone. The driver does not
++know which flow is from which table and takes out all of them, also those of a
++new table that is there already. Nothing is lost: the next packets go through the
++CPU, and the kernel offers the connection again.
++
++This goes for flows by wire as well as for those to WiFi, and it was the same
++before there were flows to WiFi. The driver for the WED has a block of its own
++and gets a function for the same (airoha_ppe_dev_flow_unbind()).
++
++The lock order is the one of adding a flow: flow_block_lock of the table, then
++flow_offload_mutex.
++
++Tested with KUnit, the flow table code of the kernel and a made-up PPE
++(tests/hwnat-ppe of dttos-mt41p): a reload during a download, a port of the NAT
++that goes to another client during the reload, and a second table that stays.
++Not tried on a router.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ drivers/net/ethernet/airoha/airoha_eth.c  |  3 +++
++ drivers/net/ethernet/airoha/airoha_eth.h  |  1 +
++ drivers/net/ethernet/airoha/airoha_ppe.c  | 43 +++++++++++++++++++++++++++++++
++ include/linux/soc/airoha/airoha_offload.h |  8 ++++++
++ 4 files changed, 55 insertions(+)
++
++--- a/drivers/net/ethernet/airoha/airoha_eth.c
+++++ b/drivers/net/ethernet/airoha/airoha_eth.c
++@@ -3730,6 +3730,7 @@ static int airoha_dev_setup_tc_block(struct net_device *dev,
++ 				     struct flow_block_offload *f)
++ {
++ 	flow_setup_cb_t *cb = airoha_dev_setup_tc_block_cb;
+++	struct airoha_gdm_dev *gdm_dev = netdev_priv(dev);
++ 	static LIST_HEAD(block_cb_list);
++ 	struct flow_block_cb *block_cb;
++ 
++@@ -3760,6 +3761,8 @@ static int airoha_dev_setup_tc_block(struct net_device *dev,
++ 		if (!flow_block_cb_decref(block_cb)) {
++ 			flow_block_cb_remove(block_cb, f);
++ 			list_del(&block_cb->driver_list);
+++			/* nobody ends the flows of this table any more */
+++			airoha_ppe_flow_unbind(&gdm_dev->eth->ppe->dev);
++ 		}
++ 		return 0;
++ 	default:
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -850,6 +850,7 @@ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
++ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++ 			  u16 hash, bool rx_wlan);
++ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+++void airoha_ppe_flow_unbind(struct airoha_ppe_dev *dev);
++ int airoha_ppe_init(struct airoha_eth *eth);
++ void airoha_ppe_deinit(struct airoha_eth *eth);
++ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -2212,6 +2212,48 @@ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
++ 	return err;
++ }
++ 
+++/* A flow table has lost its way to this device, usually because it is about to
+++ * be freed. The kernel then ends its flows without a word to the driver, but the
+++ * PPE would go on with them for as long as packets come: by rules that are gone,
+++ * and for a NAT port that may have been given to somebody else.
+++ * Which flows were in that table is not known here, so take out all of them. The
+++ * packets of those that go on reach the CPU, and the kernel offers them again.
+++ */
+++void airoha_ppe_flow_unbind(struct airoha_ppe_dev *dev)
+++{
+++	struct airoha_ppe *ppe = dev->priv;
+++	struct airoha_eth *eth = ppe->eth;
+++	struct airoha_flow_table_entry *e;
+++	struct rhashtable_iter iter;
+++	int err = 0;
+++
+++	mutex_lock(&flow_offload_mutex);
+++
+++	/* A walk may miss some when the table changes. New ones need the mutex. */
+++	while (!err && atomic_read(&eth->flow_table.nelems)) {
+++		rhashtable_walk_enter(&eth->flow_table, &iter);
+++		rhashtable_walk_start(&iter);
+++		while (!err && (e = rhashtable_walk_next(&iter))) {
+++			struct flow_cls_offload f = {};
+++
+++			/* the table got another size, the walk begins anew */
+++			if (IS_ERR(e))
+++				continue;
+++
+++			f.cookie = e->cookie;
+++			rhashtable_walk_stop(&iter);
+++			err = airoha_ppe_flow_offload_destroy(eth, &f);
+++			cond_resched();
+++			rhashtable_walk_start(&iter);
+++		}
+++		rhashtable_walk_stop(&iter);
+++		rhashtable_walk_exit(&iter);
+++	}
+++	WARN_ON_ONCE(err);
+++
+++	mutex_unlock(&flow_offload_mutex);
+++}
+++
++ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++ 			  u16 hash, bool rx_wlan)
++ {
++@@ -2326,6 +2368,7 @@ int airoha_ppe_init(struct airoha_eth *eth)
++ 
++ 	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
++ 	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
+++	ppe->dev.ops.flow_unbind = airoha_ppe_flow_unbind;
++ 	ppe->dev.priv = ppe;
++ 	ppe->eth = eth;
++ 	INIT_HLIST_HEAD(&ppe->pending_flows);
++--- a/include/linux/soc/airoha/airoha_offload.h
+++++ b/include/linux/soc/airoha/airoha_offload.h
++@@ -21,6 +21,7 @@ struct airoha_ppe_dev {
++ 		void (*check_skb)(struct airoha_ppe_dev *dev,
++ 				  struct sk_buff *skb, u16 hash,
++ 				  bool rx_wlan);
+++		void (*flow_unbind)(struct airoha_ppe_dev *dev);
++ 	} ops;
++ 
++ 	void *priv;
++@@ -42,6 +43,13 @@ static inline void airoha_ppe_dev_check_skb(struct airoha_ppe_dev *dev,
++ {
++ 	dev->ops.check_skb(dev, skb, hash, rx_wlan);
++ }
+++
+++/* also tells a module that this kernel has it */
+++#define airoha_ppe_dev_flow_unbind airoha_ppe_dev_flow_unbind
+++static inline void airoha_ppe_dev_flow_unbind(struct airoha_ppe_dev *dev)
+++{
+++	dev->ops.flow_unbind(dev);
+++}
++ #else
++ static inline struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev)
++ {
+-- 
+2.56.1
+

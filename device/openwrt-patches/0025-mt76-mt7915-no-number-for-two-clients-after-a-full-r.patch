@@ -1,0 +1,530 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 12:00:00 +0530
+Subject: [PATCH] mt76: mt7915: no number for two clients after a full reset
+
+After a full reset of the WiFi chip mt76 could give the same number to two
+clients: when one of them left while mac80211 was adding all of them again. The
+two then shared one record and one key in the chip. In the same time a new group
+key, a change of the beacon or the end of a block-ack session went to the old
+number of a network or client, which may be somebody else's by then.
+
+Now nothing goes to the chip under an old number. mac80211 sends all of it again
+as soon as the client or the network has its new one. One rare case is left, a
+client that joins just while its band waits: see the end of the text in the patch.
+
+This is a fault of mt76 itself, on every router with an MT7915, MT7916 or MT7986
+and without a WED. The patch stands alone. It goes in front of the ones for the
+WED and works with and without them.
+
+Found by reading and shown with the functions of mt76 and mac80211 on a PC
+(tests/wed-stations of dttos-mt41p). Not tried on a router.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ ...-for-two-stations-after-a-full-reset.patch | 493 ++++++++++++++++++
+ 1 file changed, 493 insertions(+)
+ create mode 100644 package/kernel/mt76/patches/109-wifi-mt76-mt7915-no-number-for-two-stations-after-a-full-reset.patch
+
+diff --git a/package/kernel/mt76/patches/109-wifi-mt76-mt7915-no-number-for-two-stations-after-a-full-reset.patch b/package/kernel/mt76/patches/109-wifi-mt76-mt7915-no-number-for-two-stations-after-a-full-reset.patch
+new file mode 100644
+index 0000000..5101c64
+--- /dev/null
++++ b/package/kernel/mt76/patches/109-wifi-mt76-mt7915-no-number-for-two-stations-after-a-full-reset.patch
+@@ -0,0 +1,493 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 12:00:00 +0530
++Subject: [PATCH] wifi: mt76: mt7915: no number for two stations after a full reset
++
++A full reset of the chip clears the list of the numbers in use, and mac80211
++then adds every interface and every station again, one after the other. Each gets
++a new number. Until its turn has come a station still has the old one in its
++struct, and that may be the new one of another station by now.
++
++mac80211 may take such a station out in between, for example when the client
++leaves, or when adding it again fails. mt76 then ended the record of the other
++station in the chip, cleared the pointer to it and marked its number as free,
++although it was in use. The next client got the same number, and from then on
++two clients shared one record and one key in the chip. The same goes for the
++numbers of the interfaces.
++
++Other things may happen in that time, too. A network of the other band gets a
++new group key, and the key went into the record of whoever has the number now:
++that network or that client then sent with a key that nobody expects. Changes to
++the beacon or the BSS, the start and the end of a block-ack session, rates, power
++and airtime went to an old number in the same way.
++
++Count the resets. A station or an interface whose number is from before the last
++one has nothing in the chip and no number. Taking it away only gives back what
++the driver itself holds for it, and nothing goes to the chip for it until it is
++added again. mac80211 then sends everything itself: it goes through all states
++of a station, sets all keys, starts the AP, sends the BSS and the beacon, and
++ends all block-ack sessions. So
++- a key is refused with -EOPNOTSUPP. mac80211 takes that without a word and
++  encrypts by itself in the meantime,
++- a new block-ack session of the client is refused, the end of one is not an
++  error,
++- the airtime weight is kept in the driver, which sends it when the station is
++  added. The power limit of one station is refused with -EAGAIN, since nobody
++  would send it again. Without a reset in between nothing changes for either.
++
++An interface that comes up between the reset and the restart of its band already
++has a new number. mac80211 adds it once more, and it got a second one. The first
++stayed in use until the next reset, with a pointer to an interface that may be
++deleted by then. It keeps the first one now.
++
++This has nothing to do with the WED, it is the same without.
++
++mt7996 has code of its own for stations and does not use this.
++
++Not covered:
++- The counter is read without a lock in mt76_sta_state(). A reset that begins
++  right after that is seen by the next step.
++- Reading under an old number (statistics, the timer of a BSS) may give the values
++  of another one.
++- The switch of a station to a WDS number (WED version 2) and a TWT agreement have
++  the same check, but only by reading, no test runs them.
++- A client that joins after the reset while its band still waits for its turn gets
++  a number and a record at once. This record names the number that its network had
++  before the reset. mac80211 then adds the client once more with all the others,
++  and mt76_sta_replay_drop() gives the first number free without telling the chip.
++  If the client gets another number this time, its first record stays in the chip
++  with its key until the number is used again. Plain mt76 does the same. The time
++  for it is short: mac80211 drops received frames while a band waits (by reading).
++
++Found by reading, and shown with the functions of mt76 and mac80211 in a program
++on a PC (tests/wed-stations of dttos-mt41p). Not seen on a router and not tried
++on one.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ mac80211.c    |  36 ++++++++++++++++++--
++ mt76.h        |  13 ++++++++
++ mt7915/mac.c  |   6 ++--
++ mt7915/main.c | 105 +++++++++++++++++++++++++++++++++++++++++++++++-----------
++ mt7915/mcu.c  |   3 +-
++ 5 files changed, 138 insertions(+), 25 deletions(-)
++
++--- a/mac80211.c
+++++ b/mac80211.c
++@@ -944,6 +944,7 @@ void mt76_reset_device(struct mt76_dev *dev)
++ 
++ 	dev->vif_mask = 0;
++ 	memset(dev->wcid_mask, 0, sizeof(dev->wcid_mask));
+++	WRITE_ONCE(dev->reset_count, dev->reset_count + 1);
++ 
++ 	mt76_reset_phy(&dev->phy);
++ 	for (i = 0; i < ARRAY_SIZE(dev->phys); i++)
++@@ -1923,6 +1924,7 @@ mt76_sta_add(struct mt76_phy *phy, struct ieee80211_vif *vif,
++ 	if (ret)
++ 		goto out;
++ 
+++	WRITE_ONCE(wcid->reset_count, dev->reset_count);
++ 	mt76_sta_txq_wcid_set(sta, wcid->idx);
++ 
++ 	published = rcu_dereference_protected(dev->wcid[wcid->idx],
++@@ -1953,6 +1955,26 @@ void __mt76_sta_remove(struct mt76_phy *phy, struct ieee80211_vif *vif,
++ }
++ EXPORT_SYMBOL_GPL(__mt76_sta_remove);
++ 
+++/* The number of this station, its place in phy->num_sta and its record in the
+++ * chip went with the reset. Only what the driver holds itself is left.
+++ */
+++static void
+++mt76_sta_remove_lost(struct mt76_phy *phy, struct ieee80211_vif *vif,
+++		     struct ieee80211_sta *sta)
+++{
+++	struct mt76_wcid *wcid = (struct mt76_wcid *)sta->drv_priv;
+++	struct mt76_dev *dev = phy->dev;
+++	int i;
+++
+++	for (i = 0; i < ARRAY_SIZE(wcid->aggr); i++)
+++		mt76_rx_aggr_stop(dev, wcid, i);
+++
+++	if (dev->drv->sta_remove)
+++		dev->drv->sta_remove(dev, vif, sta);
+++
+++	mt76_wcid_cleanup(dev, wcid);
+++}
+++
++ static void
++ mt76_sta_remove(struct mt76_phy *phy, struct ieee80211_vif *vif,
++ 		struct ieee80211_sta *sta)
++@@ -1960,7 +1982,10 @@ mt76_sta_remove(struct mt76_phy *phy, struct ieee80211_vif *vif,
++ 	struct mt76_dev *dev = phy->dev;
++ 
++ 	mutex_lock(&dev->mutex);
++-	__mt76_sta_remove(phy, vif, sta);
+++	if (mt76_wcid_idx_lost(dev, (struct mt76_wcid *)sta->drv_priv))
+++		mt76_sta_remove_lost(phy, vif, sta);
+++	else
+++		__mt76_sta_remove(phy, vif, sta);
++ 	mutex_unlock(&dev->mutex);
++ }
++ 
++@@ -1988,6 +2013,12 @@ int mt76_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 	if (!dev->drv->sta_event)
++ 		return 0;
++ 
+++	/* Its number may be the one of another station by now. mac80211 goes
+++	 * through all states again when it adds the station.
+++	 */
+++	if (mt76_wcid_idx_lost(dev, (struct mt76_wcid *)sta->drv_priv))
+++		return 0;
+++
++ 	if (old_state == IEEE80211_STA_AUTH &&
++ 	    new_state == IEEE80211_STA_ASSOC)
++ 		ev = MT76_STA_EVENT_ASSOC;
++@@ -2013,7 +2044,8 @@ void mt76_sta_pre_rcu_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 
++ 	mutex_lock(&dev->mutex);
++ 	spin_lock_bh(&dev->status_lock);
++-	rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
+++	if (rcu_access_pointer(dev->wcid[wcid->idx]) == wcid)
+++		rcu_assign_pointer(dev->wcid[wcid->idx], NULL);
++ 	spin_unlock_bh(&dev->status_lock);
++ 	mutex_unlock(&dev->mutex);
++ }
++--- a/mt76.h
+++++ b/mt76.h
++@@ -437,6 +437,8 @@ struct mt76_wcid {
++ 	unsigned long ampdu_state;
++ 
++ 	u16 idx;
+++	/* idx is ours while this is the one of the device */
+++	u16 reset_count;
++ 	u8 hw_key_idx;
++ 	u8 hw_key_idx2;
++ 
++@@ -1105,6 +1107,7 @@ struct mt76_dev {
++ 	spinlock_t status_lock;
++ 
++ 	u32 wcid_mask[DIV_ROUND_UP(MT76_N_WCIDS, 32)];
+++	u16 reset_count;
++ 
++ 	u64 vif_mask;
++ 
++@@ -1431,6 +1434,16 @@ __mt76_wcid_ptr(struct mt76_dev *dev, u16 idx)
++ 
++ #define mt76_wcid_ptr(dev, idx) __mt76_wcid_ptr(&(dev)->mt76, idx)
++ 
+++/* mt76_reset_device() takes all numbers back. Until mac80211 has added a station
+++ * or an interface again, its old number may belong to another one, and nothing may
+++ * go to the chip under it. The answer is only sure with dev->mutex held.
+++ */
+++static inline bool
+++mt76_wcid_idx_lost(struct mt76_dev *dev, struct mt76_wcid *wcid)
+++{
+++	return READ_ONCE(wcid->reset_count) != READ_ONCE(dev->reset_count);
+++}
+++
++ struct mt76_dev *mt76_alloc_device(struct device *pdev, unsigned int size,
++ 				   const struct ieee80211_ops *ops,
++ 				   const struct mt76_driver_ops *drv_ops);
++--- a/mt7915/mac.c
+++++ b/mt7915/mac.c
++@@ -2126,7 +2126,8 @@ void mt7915_mac_sta_rc_work(struct work_struct *work)
++ 		msta = list_first_entry(&list, struct mt7915_sta, rc_list);
++ 		list_del_init(&msta->rc_list);
++ 
++-		if (test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags))
+++		if (test_bit(MT_WCID_FLAG_PS, &msta->wcid.flags) ||
+++		    mt76_wcid_idx_lost(&dev->mt76, &msta->wcid))
++ 			continue;
++ 
++ 		changed = msta->changed;
++@@ -2482,7 +2483,8 @@ void mt7915_mac_add_twt_setup(struct ieee80211_hw *hw,
++ 
++ 	mutex_lock(&dev->mt76.mutex);
++ 
++-	if (dev->twt.n_agrt == MT7915_MAX_TWT_AGRT)
+++	if (dev->twt.n_agrt == MT7915_MAX_TWT_AGRT ||
+++	    mt76_wcid_idx_lost(&dev->mt76, &msta->wcid))
++ 		goto unlock;
++ 
++ 	if (hweight8(msta->twt.flowid_mask) == ARRAY_SIZE(msta->twt.flow))
++--- a/mt7915/main.c
+++++ b/mt7915/main.c
++@@ -245,6 +245,15 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
++ 
++ 	mutex_lock(&dev->mt76.mutex);
++ 
+++	/* It came up after a reset and before its band did: mac80211 adds it once
+++	 * more, and the chip knows it already.
+++	 */
+++	if (rcu_access_pointer(dev->mt76.wcid[mvif->sta.wcid.idx]) ==
+++	    &mvif->sta.wcid) {
+++		mutex_unlock(&dev->mt76.mutex);
+++		return 0;
+++	}
+++
++ 	mt76_testmode_reset(phy->mt76, true);
++ 
++ 	if (vif->type == NL80211_IFTYPE_MONITOR &&
++@@ -286,6 +295,7 @@ static int mt7915_add_interface(struct ieee80211_hw *hw,
++ 
++ 	INIT_LIST_HEAD(&mvif->sta.rc_list);
++ 	mvif->sta.wcid.idx = idx;
+++	mvif->sta.wcid.reset_count = dev->mt76.reset_count;
++ 	mvif->sta.wcid.tx_info |= MT_WCID_TX_INFO_SET;
++ 	mt76_wcid_init(&mvif->sta.wcid, phy->mt76->band_idx);
++ 	mt76_wcid_rx_group_pn_set(&mvif->sta.wcid, vif,
++@@ -338,9 +348,13 @@ static void mt7915_remove_interface(struct ieee80211_hw *hw,
++ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
++ 	int idx = msta->wcid.idx;
+++	bool lost = mt76_wcid_idx_lost(&dev->mt76, &msta->wcid);
++ 
++-	mt7915_mcu_add_bss_info(phy, vif, false);
++-	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+++	/* After a reset both numbers of this interface may be in use elsewhere */
+++	if (!lost) {
+++		mt7915_mcu_add_bss_info(phy, vif, false);
+++		mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+++	}
++ 
++ 	mutex_lock(&dev->mt76.mutex);
++ 	mt76_testmode_reset(phy->mt76, true);
++@@ -349,14 +363,16 @@ static void mt7915_remove_interface(struct ieee80211_hw *hw,
++ 	if (vif == phy->monitor_vif)
++ 		phy->monitor_vif = NULL;
++ 
++-	mt7915_mcu_add_dev_info(phy, vif, false);
++-
++-	rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
+++	if (!lost)
+++		mt7915_mcu_add_dev_info(phy, vif, false);
++ 
++ 	mutex_lock(&dev->mt76.mutex);
++-	dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
++-	phy->omac_mask &= ~BIT_ULL(mvif->mt76.omac_idx);
++-	mt76_wcid_mask_clear(dev->mt76.wcid_mask, mvif->sta.wcid.idx);
+++	if (!mt76_wcid_idx_lost(&dev->mt76, &msta->wcid)) {
+++		rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
+++		dev->mt76.vif_mask &= ~BIT_ULL(mvif->mt76.idx);
+++		phy->omac_mask &= ~BIT_ULL(mvif->mt76.omac_idx);
+++		mt76_wcid_mask_clear(dev->mt76.wcid_mask, idx);
+++	}
++ 	mt76_cntdwn_clear(&mvif->cntdwn);
++ 	mutex_unlock(&dev->mt76.mutex);
++ 
++@@ -452,6 +468,12 @@ static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
++ 
++ 	mutex_lock(&dev->mt76.mutex);
++ 
+++	/* mac80211 sets it again */
+++	if (cmd == SET_KEY && mt76_wcid_idx_lost(&dev->mt76, wcid)) {
+++		err = -EOPNOTSUPP;
+++		goto out;
+++	}
+++
++ 	if (cmd == SET_KEY && !sta && !mvif->mt76.cipher) {
++ 		mvif->mt76.cipher = mt76_connac_mcu_get_cipher(key->cipher);
++ 		mt7915_mcu_add_bss_info(phy, vif, true);
++@@ -503,7 +525,9 @@ mt7915_bss_rfch_update_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
++ 	struct mt7915_phy *phy = data;
++ 	bool bss_added;
++ 
++-	if (vif->type == NL80211_IFTYPE_MONITOR)
+++	if (vif->type == NL80211_IFTYPE_MONITOR ||
+++	    mt76_wcid_idx_lost(&phy->dev->mt76,
+++			       &((struct mt7915_vif *)vif->drv_priv)->sta.wcid))
++ 		return;
++ 
++ 	if (vif->type == NL80211_IFTYPE_STATION)
++@@ -682,12 +706,22 @@ static void mt7915_bss_info_changed(struct ieee80211_hw *hw,
++ 				    struct ieee80211_bss_conf *info,
++ 				    u64 changed)
++ {
+++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
++ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++ 	int set_bss_info = -1, set_sta = -1;
++ 
++ 	mutex_lock(&dev->mt76.mutex);
++ 
+++	if (mt76_wcid_idx_lost(&dev->mt76, &mvif->sta.wcid)) {
+++		/* mac80211 sends all of it again, but not that a countdown
+++		 * has ended
+++		 */
+++		if (!mt76_cntdwn_type(info))
+++			mt76_cntdwn_clear(&mvif->cntdwn);
+++		goto out;
+++	}
+++
++ 	/*
++ 	 * station mode uses BSSID to map the wlan entry to a peer,
++ 	 * and then peer references bss_info_rfch to set bandwidth cap.
++@@ -747,6 +781,7 @@ static void mt7915_bss_info_changed(struct ieee80211_hw *hw,
++ 	if (set_sta == 0)
++ 		mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
++ 
+++out:
++ 	mutex_unlock(&dev->mt76.mutex);
++ }
++ 
++@@ -772,14 +807,18 @@ static int
++ mt7915_start_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 		struct ieee80211_bss_conf *link_conf)
++ {
+++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
++ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++-	int err;
+++	int err = 0;
++ 
++ 	mutex_lock(&dev->mt76.mutex);
++ 
++ 	mt7915_vif_check_caps(phy, vif);
++ 
+++	if (mt76_wcid_idx_lost(&dev->mt76, &mvif->sta.wcid))
+++		goto out;
+++
++ 	err = mt7915_mcu_add_bss_info(phy, vif, true);
++ 	if (err)
++ 		goto out;
++@@ -794,10 +833,12 @@ static void
++ mt7915_stop_ap(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 	       struct ieee80211_bss_conf *link_conf)
++ {
+++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
++ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++ 
++ 	mutex_lock(&dev->mt76.mutex);
++-	mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
+++	if (!mt76_wcid_idx_lost(&dev->mt76, &mvif->sta.wcid))
+++		mt7915_mcu_add_sta(dev, vif, NULL, CONN_STATE_DISCONNECT, false);
++ 	mutex_unlock(&dev->mt76.mutex);
++ }
++ 
++@@ -871,7 +912,8 @@ __mt7915_drop_sta(void *ptr, u8 *mac, struct ieee80211_vif *vif)
++ 		return;
++ 
++ 	sta = ieee80211_find_sta_by_ifaddr(data->hw, data->sta_addr, mac);
++-	if (!sta)
+++	if (!sta || mt76_wcid_idx_lost(&data->dev->mt76,
+++				       (struct mt76_wcid *)sta->drv_priv))
++ 		return;
++ 
++ 	msta = (struct mt7915_sta *)sta->drv_priv;
++@@ -1048,8 +1090,9 @@ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
++ 	struct mt7915_sta *msta = (struct mt7915_sta *)sta->drv_priv;
++ 	int i;
++ 
++-	mt7915_mac_wtbl_update(dev, msta->wcid.idx,
++-			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+++	if (!mt76_wcid_idx_lost(mdev, &msta->wcid))
+++		mt7915_mac_wtbl_update(dev, msta->wcid.idx,
+++				       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
++ 
++ 	if (msta->conn_state == CONN_STATE_CONNECT)
++ 		mt7915_rx_restore_other_sta(dev, msta);
++@@ -1129,6 +1172,7 @@ mt7915_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 	u16 ssn = params->ssn;
++ 	struct mt76_txq *mtxq;
++ 	int ret = 0;
+++	bool lost;
++ 
++ 	if (!txq)
++ 		return -EINVAL;
++@@ -1136,26 +1180,37 @@ mt7915_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 	mtxq = (struct mt76_txq *)txq->drv_priv;
++ 
++ 	mutex_lock(&dev->mt76.mutex);
+++	/* The chip knows of no session then. mac80211 ends all of them after it
+++	 * has added the station again.
+++	 */
+++	lost = mt76_wcid_idx_lost(&dev->mt76, &msta->wcid);
++ 	switch (action) {
++ 	case IEEE80211_AMPDU_RX_START:
+++		if (lost) {
+++			ret = -EAGAIN;
+++			break;
+++		}
++ 		mt76_rx_aggr_start(&dev->mt76, &msta->wcid, tid, ssn,
++ 				   params->buf_size);
++ 		ret = mt7915_mcu_add_rx_ba(dev, params, true);
++ 		break;
++ 	case IEEE80211_AMPDU_RX_STOP:
++ 		mt76_rx_aggr_stop(&dev->mt76, &msta->wcid, tid);
++-		ret = mt7915_mcu_add_rx_ba(dev, params, false);
+++		if (!lost)
+++			ret = mt7915_mcu_add_rx_ba(dev, params, false);
++ 		break;
++ 	case IEEE80211_AMPDU_TX_OPERATIONAL:
++ 		mtxq->aggr = true;
++ 		mtxq->send_bar = false;
++-		ret = mt7915_mcu_add_tx_ba(dev, params, true);
+++		if (!lost)
+++			ret = mt7915_mcu_add_tx_ba(dev, params, true);
++ 		break;
++ 	case IEEE80211_AMPDU_TX_STOP_FLUSH:
++ 	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
++ 		mtxq->aggr = false;
++ 		clear_bit(tid, &msta->wcid.ampdu_state);
++-		ret = mt7915_mcu_add_tx_ba(dev, params, false);
+++		if (!lost)
+++			ret = mt7915_mcu_add_tx_ba(dev, params, false);
++ 		break;
++ 	case IEEE80211_AMPDU_TX_START:
++ 		set_bit(tid, &msta->wcid.ampdu_state);
++@@ -1164,7 +1219,8 @@ mt7915_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 	case IEEE80211_AMPDU_TX_STOP_CONT:
++ 		mtxq->aggr = false;
++ 		clear_bit(tid, &msta->wcid.ampdu_state);
++-		ret = mt7915_mcu_add_tx_ba(dev, params, false);
+++		if (!lost)
+++			ret = mt7915_mcu_add_tx_ba(dev, params, false);
++ 		ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
++ 		break;
++ 	}
++@@ -1564,7 +1620,8 @@ static void mt7915_sta_wed_set_4addr(struct ieee80211_hw *hw,
++ 	lockdep_assert_held(&dev->mt76.mutex);
++ 
++ 	prev_idx = msta->wcid.idx;
++-	if (mt7915_wcid_is_wds(prev_idx) || msta->twt.flowid_mask)
+++	if (mt7915_wcid_is_wds(prev_idx) || msta->twt.flowid_mask ||
+++	    mt76_wcid_idx_lost(&dev->mt76, &msta->wcid))
++ 		return;
++ 
++ 	idx = mt7915_wcid_wds_alloc(dev);
++@@ -1669,7 +1726,8 @@ static void mt7915_sta_set_airtime_weight(struct ieee80211_hw *hw,
++ 
++ 	msta->airtime_weight = weight;
++ 	/* mt7915_mac_sta_add() creates the firmware entry of the station */
++-	if (!is_mt7915(&dev->mt76))
+++	if (!is_mt7915(&dev->mt76) &&
+++	    !mt76_wcid_idx_lost(&dev->mt76, &msta->wcid))
++ 		mt7915_mcu_set_vow_drr_ctrl(dev, msta, VOW_DRR_CTRL_STA_ALL,
++ 					    weight);
++ 
++@@ -1690,6 +1748,13 @@ static int mt7915_sta_set_txpwr(struct ieee80211_hw *hw,
++ 
++ 	mutex_lock(&dev->mt76.mutex);
++ 
+++	/* nobody would send it again */
+++	if (mt76_wcid_idx_lost(&dev->mt76,
+++			       (struct mt76_wcid *)sta->drv_priv)) {
+++		ret = -EAGAIN;
+++		goto out;
+++	}
+++
++ 	/* NOTE: temporarily use 0 as minimum limit, which is a
++ 	 * global setting and will be applied to all stations.
++ 	 */
++--- a/mt7915/mcu.c
+++++ b/mt7915/mcu.c
++@@ -2569,7 +2569,8 @@ int mt7915_mcu_add_beacon(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 	u64 now = ktime_get_boottime_ns();
++ 	bool ext_phy = phy != &dev->phy;
++ 
++-	if (vif->bss_conf.nontransmitted)
+++	if (vif->bss_conf.nontransmitted ||
+++	    mt76_wcid_idx_lost(&dev->mt76, &mvif->sta.wcid))
++ 		return 0;
++ 
++ 	if (!mt7915_mcu_beacon_cntdwn_prepare(dev, hw, vif, en, now))
+-- 
+2.56.1
+

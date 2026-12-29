@@ -1,0 +1,618 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 07:57:01 +0530
+Subject: [PATCH] airoha: en7523: use the random number generator
+
+It looks like the one of the EN7581, and OpenWrt has the driver. A device tree
+entry alone would not do, for reasons found in the machine code of the GX Group
+MT41P's stock firmware (boot loader and kernel):
+
+- The boot loader closes three clock gates of the generator on every start.
+  The clock driver gets a clock for them, the generator's driver switches it
+  on. The stock kernel has a function for this too, but never calls it.
+- The driver waits for the first health test for 1000 seconds instead of 0.1,
+  because the time is in the wrong unit. Built into the kernel, it would have
+  held up the start for a quarter of an hour.
+- The stock kernel ends the interrupt in another way than the EN7581's driver,
+  whose mask bit is not confirmed on this chip. So the interrupt is not used.
+
+The driver also releases the generator's two reset lines before it touches a
+register, waits as long as the stock kernel does, and reports missing data only
+once. Which registers were seen in the stock kernel's code and which are taken
+over from the EN7581 as a guess is in patch 945-03.
+
+The data is mixed into the kernel's pool, but credited with next to no entropy
+until its quality has been measured.
+
+Driver and core are modules now, and the driver is not loaded at the start:
+should a register access hang the bus, it would do so on every start. It is
+loaded by hand for the first trial: modprobe airoha-trng.
+
+Not tried on the router.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ target/linux/airoha/dts/en7523.dtsi           |  13 +
+ target/linux/airoha/en7523/config-6.18        |   3 +-
+ target/linux/airoha/en7523/target.mk          |   3 +
+ target/linux/airoha/modules.mk                |  18 ++
+ ...a-fix-the-timeout-of-the-health-test.patch |  33 ++
+ ...523-add-the-TRNG-clock-of-the-EN7523.patch | 152 +++++++++
+ .../945-03-hwrng-airoha-add-the-EN7523.patch  | 294 ++++++++++++++++++
+ 7 files changed, 514 insertions(+), 2 deletions(-)
+ create mode 100644 target/linux/airoha/patches-6.18/945-01-hwrng-airoha-fix-the-timeout-of-the-health-test.patch
+ create mode 100644 target/linux/airoha/patches-6.18/945-02-clk-en7523-add-the-TRNG-clock-of-the-EN7523.patch
+ create mode 100644 target/linux/airoha/patches-6.18/945-03-hwrng-airoha-add-the-EN7523.patch
+
+diff --git a/target/linux/airoha/dts/en7523.dtsi b/target/linux/airoha/dts/en7523.dtsi
+index 3a04fb0..daf0045 100644
+--- a/target/linux/airoha/dts/en7523.dtsi
++++ b/target/linux/airoha/dts/en7523.dtsi
+@@ -231,6 +231,19 @@
+ 		};
+ 	};
+ 
++	/*
++	 * The boot loader switches the clock off on every start. The state it
++	 * leaves the resets in is not known.
++	 */
++	rng@1faa1000 {
++		compatible = "airoha,en7523-trng";
++		reg = <0x1faa1000 0xc04>;
++		interrupts = <GIC_SPI 35 IRQ_TYPE_LEVEL_HIGH>;
++		clocks = <&scu EN7523_CLK_TRNG>;
++		resets = <&scu EN7523_TRNG_RST>,
++			 <&scu EN7523_TRNG_MSTART_RST>;
++	};
++
+ 	/*
+ 	 * Registers and interrupt follow the vendor tree. There is no reset on
+ 	 * purpose: the boot loader writes the chip's impedance values into the
+diff --git a/target/linux/airoha/en7523/config-6.18 b/target/linux/airoha/en7523/config-6.18
+index ccf8f94..defc4b1 100644
+--- a/target/linux/airoha/en7523/config-6.18
++++ b/target/linux/airoha/en7523/config-6.18
+@@ -148,8 +148,7 @@ CONFIG_HAVE_SMP=y
+ CONFIG_HOTPLUG_CORE_SYNC=y
+ CONFIG_HOTPLUG_CORE_SYNC_DEAD=y
+ CONFIG_HOTPLUG_CPU=y
+-CONFIG_HW_RANDOM=y
+-CONFIG_HW_RANDOM_AIROHA=y
++# CONFIG_HW_RANDOM_AIROHA is not set
+ CONFIG_HZ_FIXED=0
+ CONFIG_INITRAMFS_SOURCE=""
+ # CONFIG_IOMMUFD is not set
+diff --git a/target/linux/airoha/en7523/target.mk b/target/linux/airoha/en7523/target.mk
+index 607077e..2c420be 100644
+--- a/target/linux/airoha/en7523/target.mk
++++ b/target/linux/airoha/en7523/target.mk
+@@ -4,3 +4,6 @@ BOARDNAME:=EN7523 / EN7529 / EN7562
+ CPU_TYPE:=cortex-a7
+ KERNELNAME:=Image dtbs
+ FEATURES+=source-only
++
++DEFAULT_PACKAGES += \
++	kmod-random-airoha
+diff --git a/target/linux/airoha/modules.mk b/target/linux/airoha/modules.mk
+index 83c6797..a17a87e 100644
+--- a/target/linux/airoha/modules.mk
++++ b/target/linux/airoha/modules.mk
+@@ -22,3 +22,21 @@ endef
+ $(eval $(call KernelPackage,pwm-airoha))
+ 
+ 
++# Not loaded at the start (no AUTOLOAD): the driver has not run on hardware yet,
++# and a register access that hangs the bus would stop every start. For a first
++# trial: modprobe airoha-trng
++define KernelPackage/random-airoha
++  SUBMENU:=$(OTHER_MENU)
++  TITLE:=Airoha random number generator
++  DEPENDS:=@TARGET_airoha_en7523 +kmod-random-core
++  KCONFIG:=CONFIG_HW_RANDOM_AIROHA
++  FILES:=$(LINUX_DIR)/drivers/char/hw_random/airoha-trng.ko
++endef
++
++define KernelPackage/random-airoha/description
++ Kernel module for the random number generator of the Airoha EN7523. It is not
++ loaded by itself, because it has not run on hardware yet. To load it:
++ modprobe airoha-trng. The other Airoha targets have the driver in their kernel.
++endef
++
++$(eval $(call KernelPackage,random-airoha))
+diff --git a/target/linux/airoha/patches-6.18/945-01-hwrng-airoha-fix-the-timeout-of-the-health-test.patch b/target/linux/airoha/patches-6.18/945-01-hwrng-airoha-fix-the-timeout-of-the-health-test.patch
+new file mode 100644
+index 0000000..e6015ce
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/945-01-hwrng-airoha-fix-the-timeout-of-the-health-test.patch
+@@ -0,0 +1,33 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 08:10:00 +0530
++Subject: [PATCH] hwrng: airoha - fix the timeout of the health test
++
++wait_for_completion_timeout() takes jiffies, BUSY_LOOP_TIMEOUT is in
++microseconds. With HZ=100 the driver waits 1000 seconds instead of 0.1 when
++the interrupt does not come, and the start of the system waits with it if the
++driver is built in.
++---
++ drivers/char/hw_random/airoha-trng.c |    4 +++-
++ 1 file changed, 3 insertions(+), 1 deletion(-)
++
++--- a/drivers/char/hw_random/airoha-trng.c
+++++ b/drivers/char/hw_random/airoha-trng.c
++@@ -10,6 +10,7 @@
++ #include <linux/interrupt.h>
++ #include <linux/io.h>
++ #include <linux/iopoll.h>
+++#include <linux/jiffies.h>
++ #include <linux/platform_device.h>
++ 
++ #define TRNG_IP_RDY			0x800
++@@ -87,7 +88,8 @@
++ 	airoha_trng_irq_unmask(trng);
++ 	writel(0, trng->base + TRNG_HEALTH_TEST_SW_RST);
++ 
++-	ret = wait_for_completion_timeout(&trng->rng_op_done, BUSY_LOOP_TIMEOUT);
+++	ret = wait_for_completion_timeout(&trng->rng_op_done,
+++					  usecs_to_jiffies(BUSY_LOOP_TIMEOUT));
++ 	if (ret <= 0) {
++ 		dev_err(trng->dev, "Timeout waiting for Health Check\n");
++ 		airoha_trng_irq_mask(trng);
+diff --git a/target/linux/airoha/patches-6.18/945-02-clk-en7523-add-the-TRNG-clock-of-the-EN7523.patch b/target/linux/airoha/patches-6.18/945-02-clk-en7523-add-the-TRNG-clock-of-the-EN7523.patch
+new file mode 100644
+index 0000000..50c99b0
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/945-02-clk-en7523-add-the-TRNG-clock-of-the-EN7523.patch
+@@ -0,0 +1,152 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 08:10:00 +0530
++Subject: [PATCH] clk: en7523: add the TRNG clock of the EN7523
++
++The EN7523 has three clock gates for its random number generator. The boot
++loader of the GX Group MT41P (BL2) closes them on every start, and its stock
++kernel has a function that opens the same three bits. Both were read from the
++machine code. Not run on hardware yet.
++---
++ drivers/clk/clk-en7523.c               |   98 ++++++++++++++++++++++++++++++++
++ include/dt-bindings/clock/en7523-clk.h |    1 
++ 2 files changed, 98 insertions(+), 1 deletion(-)
++
++--- a/drivers/clk/clk-en7523.c
+++++ b/drivers/clk/clk-en7523.c
++@@ -37,6 +37,13 @@
++ #define REG_SPI_CLK_FREQ_SEL		0x1c8
++ #define REG_NPU_CLK_DIV_SEL		0x1fc
++ #define REG_CRYPTO_CLKSRC		0x200
+++/* EN7523 clock gates, the names are not the vendor's */
+++#define REG_CLK_GATE1			0x1e4
+++#define   REG_CLK_GATE1_TRNG		BIT(3)
+++#define REG_CLK_GATE2			0x1e8
+++#define   REG_CLK_GATE2_TRNG		BIT(21)
+++#define REG_CLK_GATE3			0x1ec
+++#define   REG_CLK_GATE3_TRNG		BIT(0)
++ #define REG_RESET_CONTROL2		0x830
++ #define   REG_RESET2_CONTROL_PCIE2	BIT(27)
++ #define REG_RESET_CONTROL1		0x834
++@@ -1296,6 +1303,90 @@
++ 	writel(val & ~mask, np_base + REG_PCI_CONTROL);
++ }
++ 
+++/* The TRNG has three gates. The boot loader closes all of them. */
+++static const struct {
+++	u32 reg;
+++	u32 mask;
+++} en7523_trng_gates[] = {
+++	{ REG_CLK_GATE1, REG_CLK_GATE1_TRNG },
+++	{ REG_CLK_GATE2, REG_CLK_GATE2_TRNG },
+++	{ REG_CLK_GATE3, REG_CLK_GATE3_TRNG },
+++};
+++
+++static void en7523_trng_set(struct clk_hw *hw, bool enable)
+++{
+++	struct en_clk_gate *cg = container_of(hw, struct en_clk_gate, hw);
+++	struct en_clk_priv *priv = dev_get_drvdata(clk_hw_get_dev(hw));
+++	u32 val;
+++	int i;
+++
+++	guard(spinlock_irqsave)(&priv->lock);
+++
+++	for (i = 0; i < ARRAY_SIZE(en7523_trng_gates); i++) {
+++		val = readl(cg->base + en7523_trng_gates[i].reg);
+++		if (enable)
+++			val |= en7523_trng_gates[i].mask;
+++		else
+++			val &= ~en7523_trng_gates[i].mask;
+++		writel(val, cg->base + en7523_trng_gates[i].reg);
+++	}
+++}
+++
+++static int en7523_trng_enable(struct clk_hw *hw)
+++{
+++	en7523_trng_set(hw, true);
+++
+++	return 0;
+++}
+++
+++static void en7523_trng_disable(struct clk_hw *hw)
+++{
+++	en7523_trng_set(hw, false);
+++}
+++
+++static int en7523_trng_is_enabled(struct clk_hw *hw)
+++{
+++	struct en_clk_gate *cg = container_of(hw, struct en_clk_gate, hw);
+++	int i;
+++
+++	for (i = 0; i < ARRAY_SIZE(en7523_trng_gates); i++)
+++		if (!(readl(cg->base + en7523_trng_gates[i].reg) &
+++		      en7523_trng_gates[i].mask))
+++			return 0;
+++
+++	return 1;
+++}
+++
+++static const struct clk_ops en7523_trng_ops = {
+++	.enable = en7523_trng_enable,
+++	.disable = en7523_trng_disable,
+++	.is_enabled = en7523_trng_is_enabled,
+++};
+++
+++static struct clk_hw *en7523_register_trng_clk(struct device *dev,
+++					       void __iomem *base)
+++{
+++	static const struct clk_init_data init = {
+++		.name = "trng",
+++		.ops = &en7523_trng_ops,
+++	};
+++	struct en_clk_gate *cg;
+++	int ret;
+++
+++	cg = devm_kzalloc(dev, sizeof(*cg), GFP_KERNEL);
+++	if (!cg)
+++		return ERR_PTR(-ENOMEM);
+++
+++	cg->base = base;
+++	cg->hw.init = &init;
+++
+++	ret = devm_clk_hw_register(dev, &cg->hw);
+++	if (ret)
+++		return ERR_PTR(ret);
+++
+++	return &cg->hw;
+++}
+++
++ static void en7523_register_clocks(struct device *dev, struct clk_hw_onecell_data *clk_data,
++ 				   void __iomem *base, void __iomem *np_base)
++ {
++@@ -1336,6 +1427,10 @@
++ 	hw = en7523_register_pcie_clk(dev, np_base);
++ 	if (!IS_ERR(hw))
++ 		clk_data->hws[EN7523_CLK_PCIE] = hw;
+++
+++	hw = en7523_register_trng_clk(dev, base);
+++	if (!IS_ERR(hw))
+++		clk_data->hws[EN7523_CLK_TRNG] = hw;
++ }
++ 
++ static int en7523_clk_hw_init(struct platform_device *pdev,
++@@ -2138,7 +2233,8 @@
++ }
++ 
++ static const struct en_clk_soc_data en7523_data = {
++-	.num_clocks = ARRAY_SIZE(en7523_base_clks) + 1,
+++	/* the PCIe and the TRNG clock on top */
+++	.num_clocks = ARRAY_SIZE(en7523_base_clks) + 2,
++ 	.pcie_ops = {
++ 		.is_enabled = en7523_pci_is_enabled,
++ 		.prepare = en7523_pci_prepare,
++--- a/include/dt-bindings/clock/en7523-clk.h
+++++ b/include/dt-bindings/clock/en7523-clk.h
++@@ -11,6 +11,7 @@
++ #define EN7523_CLK_NPU		5
++ #define EN7523_CLK_CRYPTO	6
++ #define EN7523_CLK_PCIE		7
+++#define EN7523_CLK_TRNG		8
++ 
++ #define EN7581_CLK_EMMC		8
++ 
+diff --git a/target/linux/airoha/patches-6.18/945-03-hwrng-airoha-add-the-EN7523.patch b/target/linux/airoha/patches-6.18/945-03-hwrng-airoha-add-the-EN7523.patch
+new file mode 100644
+index 0000000..f7d8f0f
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/945-03-hwrng-airoha-add-the-EN7523.patch
+@@ -0,0 +1,294 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 08:10:00 +0530
++Subject: [PATCH] hwrng: airoha - add the EN7523
++
++The generator looks like the one of the EN7581, at the same address. The
++stock kernel of the GX Group MT41P has functions for it, but nothing calls
++them. Seen in their machine code:
++ - 0x800 bit 0 (ready), 0x804 (control), 0x824 bit 7 (data valid) and 0x828
++   (raw data) are used as on the EN7581
++ - 0x804 is set to 0x80010002: bit 1 is on, which the EN7581 driver does not
++   set
++ - it waits up to 10 ms for 0x800 bit 0 and for 0x824 bit 7
++ - its interrupt handler does not use 0x818. It writes 0x81c and pulses bit 12
++   of 0x1fb00830, the reset line of this part
++
++Not in that code, taken over from the EN7581 driver as a guess: the software
++reset in 0x808, the interrupt enable and mask bits in 0x818, the health test
++in 0x824 bits 16 to 18, and the counter in 0x800 bits 15:8, which has to
++reach 0x80.
++
++So the driver:
++ - switches the clock on and releases the two reset lines, if the device tree
++   names them, before the first register access. What the boot loader leaves in
++   the reset lines is not known. They are not asserted again on removal
++ - polls for the end of the health test and does not use the interrupt: it is
++   not confirmed that INTR_MASK stops it on this chip
++ - waits up to 10 ms where it waited 1 ms. On the EN7581 this only makes the
++   error come later
++ - reports missing data once, not every 10 seconds for as long as it runs
++ - credits the data with next to no entropy until its quality has been
++   measured (rng_quality in sysfs changes that)
++
++Not run on hardware yet.
++---
++ drivers/char/hw_random/airoha-trng.c               |   97 +++++++++++++++++---
++ .../bindings/rng/airoha,en7581-trng.yaml           |   23 +++++
++ 2 files changed, 104 insertions(+), 16 deletions(-)
++
++--- a/drivers/char/hw_random/airoha-trng.c
+++++ b/drivers/char/hw_random/airoha-trng.c
++@@ -5,6 +5,7 @@
++ #include <linux/module.h>
++ #include <linux/mod_devicetable.h>
++ #include <linux/bitfield.h>
+++#include <linux/clk.h>
++ #include <linux/delay.h>
++ #include <linux/hw_random.h>
++ #include <linux/interrupt.h>
++@@ -12,6 +13,8 @@
++ #include <linux/iopoll.h>
++ #include <linux/jiffies.h>
++ #include <linux/platform_device.h>
+++#include <linux/property.h>
+++#include <linux/reset.h>
++ 
++ #define TRNG_IP_RDY			0x800
++ #define   CNT_TRANS			GENMASK(15, 8)
++@@ -19,6 +22,8 @@
++ #define TRNG_NS_SEK_AND_DAT_EN		0x804
++ #define	  RNG_EN			BIT(31) /* referenced as ring_en */
++ #define	  RAW_DATA_EN			BIT(16)
+++/* Set by the EN7523 vendor driver, probably selects the noise source */
+++#define   EN7523_NS_SEL			BIT(1)
++ #define TRNG_HEALTH_TEST_SW_RST		0x808
++ #define   SW_RST			BIT(0) /* Active High */
++ #define TRNG_INTR_EN			0x818
++@@ -43,6 +48,15 @@
++ #define TRNG_CNT_TRANS_VALID		0x80
++ #define BUSY_LOOP_SLEEP			10
++ #define BUSY_LOOP_TIMEOUT		(BUSY_LOOP_SLEEP * 10000)
+++/* The EN7523 vendor driver waits this long for SAMPLE_RDY and RAW_DATA_VALID */
+++#define READY_TIMEOUT			(10 * USEC_PER_MSEC)
+++
+++struct airoha_trng_soc_data {
+++	u32 ctrl;
+++	unsigned short quality;
+++	/* Poll for the end of the health test, do not use the interrupt */
+++	bool polled;
+++};
++ 
++ struct airoha_trng {
++ 	void __iomem *base;
++@@ -50,6 +64,7 @@
++ 	struct device *dev;
++ 
++ 	struct completion rng_op_done;
+++	const struct airoha_trng_soc_data *soc;
++ };
++ 
++ static int airoha_trng_irq_mask(struct airoha_trng *trng)
++@@ -74,6 +89,22 @@
++ 	return 0;
++ }
++ 
+++static int airoha_trng_wait_health_test(struct airoha_trng *trng)
+++{
+++	u32 val;
+++
+++	if (trng->soc->polled)
+++		return readl_poll_timeout(trng->base + TRNG_HEALTH_TEST_STATUS,
+++					  val, val & RST_STARTUP_TEST_DONE,
+++					  BUSY_LOOP_SLEEP, BUSY_LOOP_TIMEOUT);
+++
+++	if (!wait_for_completion_timeout(&trng->rng_op_done,
+++					 usecs_to_jiffies(BUSY_LOOP_TIMEOUT)))
+++		return -ETIMEDOUT;
+++
+++	return 0;
+++}
+++
++ static int airoha_trng_init(struct hwrng *rng)
++ {
++ 	struct airoha_trng *trng = container_of(rng, struct airoha_trng, rng);
++@@ -88,9 +119,8 @@
++ 	airoha_trng_irq_unmask(trng);
++ 	writel(0, trng->base + TRNG_HEALTH_TEST_SW_RST);
++ 
++-	ret = wait_for_completion_timeout(&trng->rng_op_done,
++-					  usecs_to_jiffies(BUSY_LOOP_TIMEOUT));
++-	if (ret <= 0) {
+++	ret = airoha_trng_wait_health_test(trng);
+++	if (ret) {
++ 		dev_err(trng->dev, "Timeout waiting for Health Check\n");
++ 		airoha_trng_irq_mask(trng);
++ 		return -ENODEV;
++@@ -106,7 +136,7 @@
++ 
++ 	/* Check if IP is ready */
++ 	ret = readl_poll_timeout(trng->base + TRNG_IP_RDY, val,
++-				 val & SAMPLE_RDY, 10, 1000);
+++				 val & SAMPLE_RDY, 10, READY_TIMEOUT);
++ 	if (ret < 0) {
++ 		dev_err(trng->dev, "Timeout waiting for IP ready");
++ 		return -ENODEV;
++@@ -115,7 +145,7 @@
++ 	/* CNT_TRANS must be 0x80 for IP to be considered ready */
++ 	ret = readl_poll_timeout(trng->base + TRNG_IP_RDY, val,
++ 				 FIELD_GET(CNT_TRANS, val) == TRNG_CNT_TRANS_VALID,
++-				 10, 1000);
+++				 10, READY_TIMEOUT);
++ 	if (ret < 0) {
++ 		dev_err(trng->dev, "Timeout waiting for IP ready");
++ 		return -ENODEV;
++@@ -145,9 +175,10 @@
++ 	int ret;
++ 
++ 	ret = readl_poll_timeout(trng->base + TRNG_HEALTH_TEST_STATUS, status,
++-				 status & RAW_DATA_VALID, 10, 1000);
+++				 status & RAW_DATA_VALID, 10, READY_TIMEOUT);
++ 	if (ret < 0) {
++-		dev_err(trng->dev, "Timeout waiting for TRNG RAW Data valid\n");
+++		/* The hwrng core retries every 10 seconds, without an end */
+++		dev_err_once(trng->dev, "Timeout waiting for TRNG RAW Data valid\n");
++ 		return ret;
++ 	}
++ 
++@@ -171,6 +202,8 @@
++ {
++ 	struct device *dev = &pdev->dev;
++ 	struct airoha_trng *trng;
+++	struct reset_control *rst;
+++	struct clk *clk;
++ 	int irq, ret;
++ 	u32 val;
++ 
++@@ -182,16 +215,33 @@
++ 	if (IS_ERR(trng->base))
++ 		return PTR_ERR(trng->base);
++ 
+++	trng->soc = device_get_match_data(dev);
+++
+++	clk = devm_clk_get_optional_enabled(dev, NULL);
+++	if (IS_ERR(clk))
+++		return dev_err_probe(dev, PTR_ERR(clk), "Can't enable the clock\n");
+++
+++	/* Before the first register access */
+++	rst = devm_reset_control_array_get_optional_exclusive(dev);
+++	if (IS_ERR(rst))
+++		return dev_err_probe(dev, PTR_ERR(rst), "Can't get the resets\n");
+++
+++	ret = reset_control_deassert(rst);
+++	if (ret)
+++		return dev_err_probe(dev, ret, "Can't release the resets\n");
+++
++ 	irq = platform_get_irq(pdev, 0);
++ 	if (irq < 0)
++ 		return irq;
++ 
++ 	airoha_trng_irq_mask(trng);
++-	ret = devm_request_irq(&pdev->dev, irq, airoha_trng_irq, 0,
++-			       pdev->name, (void *)trng);
++-	if (ret) {
++-		dev_err(dev, "Can't get interrupt working.\n");
++-		return ret;
+++	if (!trng->soc->polled) {
+++		ret = devm_request_irq(&pdev->dev, irq, airoha_trng_irq, 0,
+++				       pdev->name, (void *)trng);
+++		if (ret) {
+++			dev_err(dev, "Can't get interrupt working.\n");
+++			return ret;
+++		}
++ 	}
++ 
++ 	init_completion(&trng->rng_op_done);
++@@ -203,7 +253,7 @@
++ 
++ 	/* Set output to raw data */
++ 	val = readl(trng->base + TRNG_NS_SEK_AND_DAT_EN);
++-	val |= RAW_DATA_EN;
+++	val |= RAW_DATA_EN | trng->soc->ctrl;
++ 	writel(val, trng->base + TRNG_NS_SEK_AND_DAT_EN);
++ 
++ 	/* Put it in SW Reset */
++@@ -214,7 +264,7 @@
++ 	trng->rng.init = airoha_trng_init;
++ 	trng->rng.cleanup = airoha_trng_cleanup;
++ 	trng->rng.read = airoha_trng_read;
++-	trng->rng.quality = 900;
+++	trng->rng.quality = trng->soc->quality;
++ 
++ 	ret = devm_hwrng_register(dev, &trng->rng);
++ 	if (ret) {
++@@ -225,8 +275,25 @@
++ 	return 0;
++ }
++ 
+++/*
+++ * The vendor driver of the EN7523 does not use INTR_MASK. It is not confirmed
+++ * that this bit stops the interrupt there, so the interrupt is not used. The
+++ * quality of the data has not been measured: it is mixed into the pool, but
+++ * credited with next to no entropy.
+++ */
+++static const struct airoha_trng_soc_data en7523_data = {
+++	.ctrl = EN7523_NS_SEL,
+++	.quality = 1,
+++	.polled = true,
+++};
+++
+++static const struct airoha_trng_soc_data en7581_data = {
+++	.quality = 900,
+++};
+++
++ static const struct of_device_id airoha_trng_of_match[] = {
++-	{ .compatible = "airoha,en7581-trng", },
+++	{ .compatible = "airoha,en7523-trng", .data = &en7523_data },
+++	{ .compatible = "airoha,en7581-trng", .data = &en7581_data },
++ 	{},
++ };
++ MODULE_DEVICE_TABLE(of, airoha_trng_of_match);
++--- a/Documentation/devicetree/bindings/rng/airoha,en7581-trng.yaml
+++++ b/Documentation/devicetree/bindings/rng/airoha,en7581-trng.yaml
++@@ -11,7 +11,9 @@
++ 
++ properties:
++   compatible:
++-    const: airoha,en7581-trng
+++    enum:
+++      - airoha,en7523-trng
+++      - airoha,en7581-trng
++ 
++   reg:
++     maxItems: 1
++@@ -19,11 +21,30 @@
++   interrupts:
++     maxItems: 1
++ 
+++  clocks:
+++    maxItems: 1
+++
+++  resets:
+++    maxItems: 2
+++
++ required:
++   - compatible
++   - reg
++   - interrupts
++ 
+++allOf:
+++  - if:
+++      properties:
+++        compatible:
+++          const: airoha,en7523-trng
+++    then:
+++      required:
+++        - clocks
+++    else:
+++      properties:
+++        clocks: false
+++        resets: false
+++
++ additionalProperties: false
++ 
++ examples:

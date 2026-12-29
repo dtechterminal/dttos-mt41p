@@ -1,0 +1,182 @@
+#!/bin/sh /etc/rc.common
+# Hardware NAT to WiFi. Two switches, and neither file is in the image:
+#   echo on >/etc/mt41p-wed          the WiFi chip sends through the WED. From
+#                                    the next restart on: mt7915e has to find it.
+#   echo on >/etc/mt41p-wed-flows    the hardware NAT may send to WiFi too. At
+#                                    once with "/etc/init.d/mt41p-wed start".
+# The second needs the first, and the hardware NAT itself (mt41p-hwnat).
+#
+# This runs before /etc/init.d/boot loads mt7915e. When the router hangs with
+# the WED, it comes back without: the mark /etc/mt41p-wed.running stays when a
+# run does not end with a shutdown, and the next start then writes "off" into
+# both files. That is also so when the watchdog of the hardware NAT forces a
+# restart. Only the third power cut in a row counts as a hang, each less than
+# ten minutes after the start. It shows by an empty crash log. Without the driver
+# for that log nobody knows: that counts as a hang, too.
+#
+# When the WiFi chip stops answering in such a run, or does not even start, WiFi
+# stays off until the next restart and the cables go on. That next restart is
+# without the WED, else the router could be without WiFi for ever. See chip_lost()
+# below, and missed_event() for the case that nobody has called it.
+
+START=09
+STOP=10
+EXTRA_COMMANDS=chip_lost
+
+ROOT=${WED_ROOT:-}
+WED=$ROOT/etc/mt41p-wed
+FLOWS=$ROOT/etc/mt41p-wed-flows
+RESTART=$ROOT/etc/mt41p-wed-restart
+RUNNING=$WED.running
+CUTS=$WED.cuts
+LOG=$ROOT/etc/mt41p-wed.log
+MODULES_CONF=$ROOT/etc/modules.conf
+OPTION='options mt7915e wed_enable=1'
+PSTORE=$ROOT/sys/fs/pstore
+BACKEND=$ROOT/sys/module/pstore/parameters/backend
+MODULE=$ROOT/sys/module/airoha_wed
+# "Y" since a chip was lost in this run
+LOST=$MODULE/parameters/chip_lost
+SWITCH=$ROOT/sys/module/airoha_eth/parameters/ppe_wifi
+# mt41p-hwnat looks for this file to see if it has asked about the last run
+HWNAT_CHECKED=$ROOT/var/run/mt41p-hwnat
+
+# the log service starts later and copies the kernel's
+say() { echo "mt41p-wed: $1" >"$ROOT/dev/kmsg"; }
+
+is_on() { [ "$(cat "$1" 2>/dev/null)" = on ]; }
+
+# kmodloader reads it a little later. No write when nothing changes.
+set_option() {
+	if grep -qxF "$OPTION" "$MODULES_CONF" 2>/dev/null; then
+		[ "$1" = on ] || sed -i "/^$OPTION\$/d" "$MODULES_CONF"
+	elif [ "$1" = on ]; then
+		[ -z "$(tail -c 1 "$MODULES_CONF" 2>/dev/null)" ] || echo >>"$MODULES_CONF"
+		echo "$OPTION" >>"$MODULES_CONF"
+	fi
+}
+
+give_up() {
+	local file
+
+	for file in "$WED" "$FLOWS"; do
+		! is_on "$file" || { echo off >"$file.new" && mv "$file.new" "$file"; }
+	done
+	set_option off
+	echo "WED switched off: $1" >>"$LOG"
+	rm -f "$RUNNING" "$CUTS"
+	# One of the two is to blame. The newer one goes first, and the hardware
+	# NAT for the cables gets another run.
+	mkdir -p "${HWNAT_CHECKED%/*}"
+	: >"$HWNAT_CHECKED"
+	sync
+	say "$1: WED is off"
+}
+
+# Only after a power cut there is no log of the old kernel in RAM. Nobody has
+# mounted it this early, and /etc/init.d/boot does it again.
+lost_power() {
+	local empty
+
+	[ "$(cat "$BACKEND" 2>/dev/null)" = ramoops ] || return 1
+	mount -t pstore pstore "$PSTORE" || return 1
+	[ -n "$(ls "$PSTORE")" ] || empty=1
+	umount "$PSTORE"
+	[ -n "$empty" ]
+}
+
+last_run_ok() {
+	local n
+
+	[ -e "$RUNNING" ] || return 0
+	if ! lost_power; then
+		give_up "the last run ended in a hang, a crash or a forced restart"
+		return 1
+	fi
+	n=$(cat "$CUTS" 2>/dev/null)
+	# damaged by the power cut? $(( )) would end the script
+	case "$n" in ''|0*|*[!0-9]*) n=0 ;; esac
+	n=$((n + 1))
+	if [ "$n" -ge 3 ]; then
+		give_up "the router lost power $n times in a row"
+		return 1
+	fi
+	echo "$n" >"$CUTS"
+}
+
+# The event that calls chip_lost() can get lost. The WED driver still knows, so this
+# looks there, ten minutes after the start and at the shutdown. The mark is gone when
+# the event was heard: whoever has switched the WED on again since then means it.
+missed_event() {
+	[ -e "$RUNNING" ] && [ "$(cat "$LOST" 2>/dev/null)" = Y ] || return 0
+	give_up "the WiFi chip does not answer any more"
+	stop
+}
+
+boot() {
+	if ! is_on "$WED"; then
+		set_option off
+		rm -f "$RUNNING" "$CUTS"
+		return 0
+	fi
+	last_run_ok || return 0
+
+	: >"$RUNNING" || return 1
+	sync
+	modprobe airoha-wed
+	if [ ! -d "$MODULE" ]; then
+		say "no driver for the WED, WiFi runs without"
+		set_option off
+		rm -f "$RUNNING" "$CUTS"
+		return 1
+	fi
+	set_option on
+	start
+	# it ran for a while: the power cuts were not its fault
+	(sleep 600 && { missed_event; [ ! -e "$CUTS" ] || { rm -f "$CUTS"; sync; }; }) >/dev/null 2>&1 &
+}
+
+# The mark tells that the WED was switched on in this run
+start() {
+	[ -e "$SWITCH" ] || return 0
+	if is_on "$WED" && is_on "$FLOWS" && [ -e "$RUNNING" ]; then
+		echo Y >"$SWITCH"
+	else
+		echo N >"$SWITCH"
+	fi
+}
+
+# WiFi goes on sending through the WED until the next restart
+stop() {
+	[ ! -e "$SWITCH" ] || echo N >"$SWITCH"
+}
+
+# From /etc/hotplug.d/pci: mt76 has given the chip up, because another try with the
+# WED attached can stop the whole router. The next start is without the WED, so this
+# cannot come again until somebody switches it on.
+#
+# With "on" in /etc/mt41p-wed-restart the router also restarts by itself, once. Off,
+# because nobody has seen yet that a restart without a power cut brings such a chip
+# back, and a chip that stays dead can stop the next start, cables and all. In any
+# case not when the restart would lead into stock, which hangs with a dead chip, and
+# not in the first hour.
+chip_lost() {
+	give_up "the WiFi chip does not answer any more"
+	stop
+	is_on "$RESTART" || return 0
+	if ! boot-guard settled; then
+		say "no restart by itself: it would lead into the stock firmware"
+	elif [ "$(cut -d. -f1 "$ROOT/proc/uptime")" -lt 3600 ]; then
+		say "no restart by itself in the first hour"
+	else
+		say "restarting to get WiFi back"
+		reboot
+	fi
+}
+
+shutdown() {
+	missed_event
+	rm -f "$RUNNING" "$CUTS"
+	sync
+	stop
+}

@@ -1,0 +1,505 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 23:55:00 +0530
+Subject: [PATCH] airoha: en7523: no endless interrupt from a dead WiFi chip
+ with the WED
+
+Patch 0029 gives a WiFi chip up that does not answer any more. In that order the WED
+stopped listening first, and the interrupt of the chip went off last. In between only
+the handler of the PCIe port was left on the line, and that one has nobody to call. A chip
+that still pulls its line then keeps one CPU busy without end. Two locks now, and each of
+them does alone:
+
+1. As soon as the chip is lost, in any context, the WED driver switches the line of the
+   PCIe port off at the interrupt controller. It also does so while the agents of the WED
+   are off in a trial of the full reset. A plain disable_irq() would not do: such a line
+   has a chained handler that does not look at the mark, so the driver sets
+   IRQ_DISABLE_UNLAZY. After a loss the line stays off until the router is restarted.
+   Nobody else needs it: with a WED the chip does not use its MSI, and the other PCIe
+   port has a line of its own. Without knowing this line the WED does not attach, and
+   WiFi runs without.
+2. mt76 switches the interrupt and the bus mastering of the chip off in its config space
+   first, while the WED still listens, and the WED after that (mt76 patch 119).
+
+Also new:
+- The second PCIe function of the chip, which nobody listens to with a WED, has its INTx
+  off as long as the WED is attached.
+- A chip that is lost during the start is told to userspace, too. The WED driver has the
+  read-only parameter chip_lost for a service that has missed the event.
+
+The two pieces belong together: the WED driver relies on mt76 for the order, and mt76 on
+the WED driver to write the interrupt mask of the chip.
+
+Without the WED nothing changes. All of it stays off by default.
+
+Not tried on the router. Nobody has seen the endless interrupt there either, it comes from
+reading the code.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ package/kernel/airoha-wed/Makefile            |   2 +-
+ package/kernel/airoha-wed/src/airoha_wed.c    | 103 +++++++-
+ package/kernel/mt76/Makefile                  |   2 +-
+ ...mt7915-no-interrupt-from-a-dead-chip.patch | 232 ++++++++++++++++++
+ 4 files changed, 331 insertions(+), 8 deletions(-)
+ create mode 100644 package/kernel/mt76/patches/119-wifi-mt76-mt7915-no-interrupt-from-a-dead-chip.patch
+
+diff --git a/package/kernel/airoha-wed/Makefile b/package/kernel/airoha-wed/Makefile
+index 0008cd4..f4a02e5 100644
+--- a/package/kernel/airoha-wed/Makefile
++++ b/package/kernel/airoha-wed/Makefile
+@@ -4,7 +4,7 @@ include $(TOPDIR)/rules.mk
+ include $(INCLUDE_DIR)/kernel.mk
+ 
+ PKG_NAME:=airoha-wed
+-PKG_RELEASE:=3
++PKG_RELEASE:=4
+ PKG_LICENSE:=GPL-2.0-only
+ 
+ include $(INCLUDE_DIR)/package.mk
+diff --git a/package/kernel/airoha-wed/src/airoha_wed.c b/package/kernel/airoha-wed/src/airoha_wed.c
+index 2731946..c1d4b09 100644
+--- a/package/kernel/airoha-wed/src/airoha_wed.c
++++ b/package/kernel/airoha-wed/src/airoha_wed.c
+@@ -15,8 +15,10 @@
+ 
+ #include <linux/debugfs.h>
+ #include <linux/dma-mapping.h>
++#include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
++#include <linux/irq.h>
+ #include <linux/module.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -136,6 +138,13 @@ struct mtk_wed_hw {
+ 	 * here touches it, and the unit stays off. Set in any context.
+ 	 */
+ 	bool chip_lost;
++	/* The line of the PCIe port itself, off when port_off is set. See
++	 * wed_port_line().
++	 */
++	int port_irq;
++	bool port_off;
++	/* for the two above: a chip can be lost while the line comes back */
++	spinlock_t port_lock;
+ 	int irq;
+ 	int index;
+ };
+@@ -143,6 +152,13 @@ struct mtk_wed_hw {
+ static struct mtk_wed_hw *hw_list[ARRAY_SIZE(en7523_wed_units)];
+ static DEFINE_MUTEX(hw_lock);
+ 
++/* For the service that switches the WED on, in case it has missed the event of the
++ * WiFi driver.
++ */
++static bool wed_lost_once;
++module_param_named(chip_lost, wed_lost_once, bool, 0444);
++MODULE_PARM_DESC(chip_lost, "a WiFi chip was lost since the module was loaded");
++
+ /* ---- Registers ---- */
+ 
+ static u32
+@@ -667,11 +683,42 @@ wed_flows_allow(struct mtk_wed_device *dev, int err)
+ 	WRITE_ONCE(dev->running, !err && !wed_chip_lost(dev));
+ }
+ 
++/* The chip pulls INTx, and the PCIe port hands that to two: to its own handler, by
++ * its own line, and to the unit, which reads the registers of the port. The driver of
++ * the port has nobody to call for this INTx. As long as the unit takes the interrupt
++ * away that does not matter. When the agents of the unit are off, the handler of the
++ * port would be called again and again, and one CPU does nothing else any more.
++ *
++ * So this line is off before the agents go off, and as soon as the chip is lost. That
++ * needs nothing from a chip that has crashed. Nobody else is on it: the MSI of the
++ * same chip only comes without a WED, and the other port has a line of its own. After
++ * a loss it stays off. There is no WiFi until the router is restarted, and that sets
++ * up the port and the interrupt controller again.
++ *
++ * In any context.
++ */
++static void
++wed_port_line(struct mtk_wed_hw *hw, bool on)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&hw->port_lock, flags);
++	if (on && hw->port_off && !READ_ONCE(hw->chip_lost)) {
++		hw->port_off = false;
++		enable_irq(hw->port_irq);
++	} else if (!on && !hw->port_off) {
++		hw->port_off = true;
++		disable_irq_nosync(hw->port_irq);
++	}
++	spin_unlock_irqrestore(&hw->port_lock, flags);
++}
++
+ static void
+ wed_set_chip_off(struct mtk_wed_hw *hw, bool off)
+ {
+ 	mutex_lock(&hw_lock);
+ 	if (hw->chip_off != off) {
++		wed_port_line(hw, !off);
+ 		if (off)
+ 			disable_irq(hw->irq);
+ 		else
+@@ -910,6 +957,9 @@ mtk_wed_chip_reset(struct mtk_wed_device *dev, bool done)
+ 	WRITE_ONCE(hw->busy, false);
+ 	wed_set_chip_off(hw, true);
+ 	wed_reset_dma(dev);
++	/* lost in the meantime: first the chip has to go off, see chip_lost() */
++	if (wed_chip_lost(dev))
++		return -EIO;
+ 	dev_info(hw->dev, "full reset: flows, DMA and interrupts are off\n");
+ 
+ 	wed_poll_off(dev);
+@@ -932,11 +982,15 @@ mtk_wed_chip_reset(struct mtk_wed_device *dev, bool done)
+ 
+ /* The WiFi chip does not answer any more, and nobody will reset it.
+  *
+- * First, in any context: the interrupt is off, there are no new flows, and from
+- * here nobody touches the chip again. Then, with "stop", when it may take a while:
+- * the flows in hardware, the DMA, the agents and the polling, all by registers of
+- * our own. No reset of the unit here: it may still wait for an answer of the chip.
+- * What is in memory stays until detach. The second part can run again.
++ * First, in any context: the line of the PCIe port and the interrupt of the unit are
++ * off, there are no new flows, and from here nobody touches the chip again. Then,
++ * with "stop", when it may take a while: the flows in hardware, the DMA, the agents
++ * and the polling, all by registers of our own. Before that the WiFi driver has
++ * switched off the interrupt and the bus mastering of the chip in its config space,
++ * as long as the agents still take its interrupt away. So there are two locks, and
++ * each of them does alone. No reset of the unit here: it may still wait for an
++ * answer of the chip. What is in memory stays until detach. The second part can run
++ * again.
+  */
+ static void
+ mtk_wed_chip_lost(struct mtk_wed_device *dev, bool stop)
+@@ -945,6 +999,8 @@ mtk_wed_chip_lost(struct mtk_wed_device *dev, bool stop)
+ 	bool busy;
+ 
+ 	WRITE_ONCE(hw->chip_lost, true);
++	wed_port_line(hw, false);
++	WRITE_ONCE(wed_lost_once, true);
+ 	WRITE_ONCE(dev->running, false);
+ 	wed_set_ext_int(dev, false);
+ 	wed_w32(dev, MTK_WED_INT_MASK, 0);
+@@ -966,6 +1022,35 @@ mtk_wed_chip_lost(struct mtk_wed_device *dev, bool stop)
+ 
+ /* ---- Attach and detach ---- */
+ 
++/* The line that the driver of the PCIe port has for all its interrupts, see
++ * wed_port_line(). Such a line has a chained handler, and that one does not look at
++ * the mark of disable_irq(). With the interrupt controller of this SoC the mark is
++ * all there is until the next interrupt, but for this flag.
++ */
++static int
++wed_find_port_line(struct mtk_wed_hw *hw, struct device *port)
++{
++	int irq;
++
++	if (hw->port_off) {
++		dev_err(hw->dev, "a chip was lost at this port\n");
++		return -EIO;
++	}
++
++	irq = dev_is_platform(port) ?
++	      platform_get_irq_byname_optional(to_platform_device(port),
++					       "pcie_irq") : -ENODEV;
++	if (irq <= 0) {
++		dev_err(hw->dev, "no interrupt line of the PCIe port: %d\n", irq);
++		return irq ? irq : -ENXIO;
++	}
++
++	irq_set_status_flags(irq, IRQ_DISABLE_UNLAZY);
++	hw->port_irq = irq;
++
++	return 0;
++}
++
+ /* The WED for the PCIe port with the chip. Both ports have their own domain and
+  * a root port with the same number, so only the address of the port tells.
+  */
+@@ -995,6 +1080,9 @@ wed_find(struct mtk_wed_device *dev)
+ 			return NULL;
+ 		}
+ 
++		if (wed_find_port_line(hw, bridge->dev.parent))
++			return NULL;
++
+ 		return hw;
+ 	}
+ 
+@@ -1028,8 +1116,10 @@ __mtk_wed_detach(struct mtk_wed_device *dev)
+ 	}
+ 
+ 	/* after a full reset that did not end */
+-	if (hw->chip_off)
++	if (hw->chip_off) {
++		wed_port_line(hw, true);
+ 		enable_irq(hw->irq);
++	}
+ 	hw->chip_off = false;
+ 	hw->flows_wait = false;
+ 	hw->busy = false;
+@@ -1589,6 +1679,7 @@ airoha_wed_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	hw->dev = dev;
++	spin_lock_init(&hw->port_lock);
+ 	hw->regs = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+ 	if (IS_ERR(hw->regs))
+ 		return PTR_ERR(hw->regs);
+diff --git a/package/kernel/mt76/Makefile b/package/kernel/mt76/Makefile
+index f126353..6925edb 100644
+--- a/package/kernel/mt76/Makefile
++++ b/package/kernel/mt76/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=mt76
+-PKG_RELEASE:=4
++PKG_RELEASE:=5
+ 
+ PKG_LICENSE:=BSD-3-Clause-Clear
+ PKG_LICENSE_FILES:=
+diff --git a/package/kernel/mt76/patches/119-wifi-mt76-mt7915-no-interrupt-from-a-dead-chip.patch b/package/kernel/mt76/patches/119-wifi-mt76-mt7915-no-interrupt-from-a-dead-chip.patch
+new file mode 100644
+index 0000000..2f0ee71
+--- /dev/null
++++ b/package/kernel/mt76/patches/119-wifi-mt76-mt7915-no-interrupt-from-a-dead-chip.patch
+@@ -0,0 +1,232 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 23:55:00 +0530
++Subject: [PATCH] wifi: mt76: mt7915: no interrupt from a dead chip that nobody serves
++
++With a WED the chip pulls INTx, and the WED takes that away. The handler of the PCIe
++port hears the same line, but it has nobody to call: no driver has asked for this INTx.
++When the WED stops listening and the chip still pulls, that handler is called without
++end, and one CPU does nothing else any more. When a chip was given up, the WED went off
++first and the interrupt of the chip last.
++
++- mt7915_mac_chip_off() switches off the interrupt and the bus mastering of the chip in
++  its config space first, while the WED still listens, and the WED after that.
++- The WED driver is told at once, in any context. It then switches off the line of the
++  PCIe port at the interrupt controller, so that nothing depends on a chip that has
++  crashed. That is in the WED driver, not in here.
++- The second PCIe function is on a port of its own. With a WED the driver does not use
++  it, so nobody listens there at all. Its INTx is off as long as a WED is attached, and
++  comes back when the driver starts without one.
++- At the start the interrupt mask of the chip was written before the WED listened. The
++  WED driver writes the same value a moment later, so the first write is gone.
++
++Also: a chip that is lost while the driver starts, or while it is unloaded, now gives
++the same line in the log and the same event (MT7915_CHIP=lost) as one that is lost
++later. Without the event the service that has switched the WED on did not hear of it, and
++every start could end like this one, without WiFi.
++
++Only with a WED whose driver has the operation chip_lost. Nothing changes without a WED,
++or with the WED driver of the MediaTek chips.
++
++Not seen on the router: neither the endless interrupt nor that this prevents it. On a PC
++the functions run against a made-up chip and WED that check at every access to a register
++that somebody serves the interrupt (tests/wed-driver of dttos-mt41p).
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ mt7915/dma.c    | 10 +++++++---
++ mt7915/init.c   |  4 +++-
++ mt7915/mac.c    | 39 +++++++++++++++++++++++++++++----------
++ mt7915/mt7915.h |  4 ++++
++ mt7915/pci.c    | 34 ++++++++++++++++++++++++++++++++--
++ 5 files changed, 75 insertions(+), 16 deletions(-)
++
++--- a/mt7915/dma.c
+++++ b/mt7915/dma.c
++@@ -372,10 +372,14 @@ int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset)
++ 		int ret;
++ 
++ 		wed_irq_mask |= MT_INT_TX_DONE_BAND0 | MT_INT_TX_DONE_BAND1;
++-		if (!is_mt798x(&dev->mt76))
++-			mt76_wr(dev, MT_INT_WED_MASK_CSR, wed_irq_mask);
++-		else
+++		/* The WED that takes care of the interrupt line writes the mask by
+++		 * itself, once it listens. Before that only the handler of the PCIe
+++		 * port hears the chip.
+++		 */
+++		if (is_mt798x(&dev->mt76))
++ 			mt76_wr(dev, MT_INT_MASK_CSR, wed_irq_mask);
+++		else if (!mt7915_wed_no_reset(dev))
+++			mt76_wr(dev, MT_INT_WED_MASK_CSR, wed_irq_mask);
++ 
++ 		ret = mt7915_mcu_wed_enable_rx_stats(dev);
++ 		if (ret)
++--- a/mt7915/init.c
+++++ b/mt7915/init.c
++@@ -910,7 +910,9 @@ static void mt7915_stop_hardware(struct mt7915_dev *dev)
++ 			napi_disable(&dev->mt76.napi[i]);
++ 	}
++ 	mt7915_mcu_exit(dev);
++-	/* before the frames and the rings are freed */
+++	/* Before the frames and the rings are freed. When the driver has just
+++	 * started, nobody else does it.
+++	 */
++ 	if (mt7915_chip_is_lost(dev))
++ 		mt7915_mac_chip_off(dev);
++ 	mt76_connac2_tx_token_put(&dev->mt76);
++--- a/mt7915/mac.c
+++++ b/mt7915/mac.c
++@@ -1789,24 +1789,48 @@ bool mt7915_mac_chip_lost(struct mt7915_dev *dev, const char *why)
++ #endif
++ }
++ 
++-/* The flows, the WED by its own registers, then the bus mastering of the chip:
++- * after this neither can reach into memory that is freed. Can run again.
+++/* One line in the log, and one event. Whoever switches the WED on at the start of the
+++ * router waits for it: the next start has to be without, or it could end in the same
+++ * way, again and again.
+++ */
+++static void
+++mt7915_mac_chip_lost_tell(struct mt7915_dev *dev)
+++{
+++	char *envp[] = { "MT7915_CHIP=lost", NULL };
+++
+++	if (dev->recovery.lost_told)
+++		return;
+++	dev->recovery.lost_told = true;
+++
+++	dev_err(dev->mt76.dev,
+++		"WiFi is off until the router is restarted: %s with the WED attached\n",
+++		dev->recovery.lost);
+++	kobject_uevent_env(&dev->mt76.dev->kobj, KOBJ_CHANGE, envp);
+++}
+++
+++/* First the interrupt and the bus mastering of the chip, in its config space, then
+++ * the flows and the WED by its own registers. Not the other way round: as long as the
+++ * chip can pull its interrupt line somebody has to take the interrupt away, and that
+++ * is the WED. After this neither can reach into memory that is freed. Can run again.
+++ *
+++ * The work comes here, and so does the end of a start that has failed or of a driver
+++ * that is unloaded.
++  */
++ void mt7915_mac_chip_off(struct mt7915_dev *dev)
++ {
+++	if (dev_is_pci(dev->mt76.dev))
+++		mt7915_pci_chip_off(dev);
++ #ifdef mtk_wed_device_chip_lost
++ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
++ 		mtk_wed_device_chip_lost(&dev->mt76.mmio.wed, true);
++ #endif
++-	if (dev_is_pci(dev->mt76.dev))
++-		mt7915_pci_chip_off(dev);
+++	mt7915_mac_chip_lost_tell(dev);
++ }
++ 
++ static void
++ mt7915_mac_chip_lost_work(struct mt7915_dev *dev)
++ {
++ 	struct mt76_phy *ext_phy = dev->mt76.phys[MT_BAND1];
++-	char *envp[] = { "MT7915_CHIP=lost", NULL };
++ 	struct mt76_dev *mdev = &dev->mt76;
++ 	int i;
++ 
++@@ -1851,11 +1875,6 @@ mt7915_mac_chip_lost_work(struct mt7915_dev *dev)
++ 	mt76_worker_enable(&mdev->tx_worker);
++ 	mutex_unlock(&mdev->mutex);
++ 
++-	dev_err(mdev->dev,
++-		"WiFi is off until the router is restarted: %s with the WED attached\n",
++-		dev->recovery.lost);
++-	kobject_uevent_env(&mdev->dev->kobj, KOBJ_CHANGE, envp);
++-
++ 	/* everybody sees it: the interfaces go down, and up is an error */
++ 	rtnl_lock();
++ 	cfg80211_shutdown_all_interfaces(mt76_hw(dev)->wiphy);
++--- a/mt7915/mt7915.h
+++++ b/mt7915/mt7915.h
++@@ -228,6 +228,8 @@ struct mt7915_hif {
++ 	u32 index;
++ 	/* a driver has it as its second one */
++ 	bool used;
+++	/* its INTx is off, see mt7915_pci_hif2_off() */
+++	bool intx_off;
++ };
++ 
++ struct mt7915_phy {
++@@ -324,6 +326,8 @@ struct mt7915_dev {
++ 		const char *lost;
++ 		/* what is left to do then has been done */
++ 		bool lost_done;
+++		/* the log and userspace know it */
+++		bool lost_told;
++ 		/* for a trial: a full reset with the WED attached all the same */
++ 		unsigned long wed_trial_until;
++ 		bool wed_trial;
++--- a/mt7915/pci.c
+++++ b/mt7915/pci.c
++@@ -63,6 +63,15 @@ static void mt7915_put_hif2(struct mt7915_hif *hif)
++ 	put_device(hif->dev);
++ }
++ 
+++static void mt7915_pci_hif_intx(struct mt7915_hif *hif, bool on)
+++{
+++	if (hif->intx_off != on)
+++		return;
+++
+++	pci_intx(to_pci_dev(hif->dev), on);
+++	hif->intx_off = !on;
+++}
+++
++ /* Config space: no register of the chip */
++ static void mt7915_pci_function_off(struct pci_dev *pdev)
++ {
++@@ -71,10 +80,11 @@ static void mt7915_pci_function_off(struct pci_dev *pdev)
++ 	if (pci_channel_offline(pdev))
++ 		return;
++ 
++-	pci_clear_master(pdev);
++ 	pci_intx(pdev, 0);
+++	pci_clear_master(pdev);
++ 	pci_read_config_word(pdev, PCI_COMMAND, &cmd);
++-	dev_info(&pdev->dev, "no bus mastering any more, command register %04x\n",
+++	dev_info(&pdev->dev,
+++		 "no interrupt and no bus mastering any more, command register %04x\n",
++ 		 cmd);
++ 
++ 	/* for whoever loads the driver again, and for the PCI core */
++@@ -151,6 +161,21 @@ static int mt7915_pci_hif2_probe(struct pci_dev *pdev)
++ 	return 0;
++ }
++ 
+++/* With a WED all interrupts come over the first function. The second one is on a
+++ * PCIe port of its own where nobody listens, so it must not pull INTx there, now or
+++ * after a crash. Whoever takes the function gets the INTx back.
+++ */
+++static void mt7915_pci_hif2_off(void)
+++{
+++	struct mt7915_hif *hif;
+++
+++	spin_lock_bh(&hif_lock);
+++	list_for_each_entry(hif, &hif_list, list)
+++		if (!READ_ONCE(hif->used))
+++			mt7915_pci_hif_intx(hif, false);
+++	spin_unlock_bh(&hif_lock);
+++}
+++
++ static int __mt7915_pci_probe(struct pci_dev *pdev,
++ 			      const struct pci_device_id *id, bool try_wed,
++ 			      bool *wed)
++@@ -193,8 +218,13 @@ static int __mt7915_pci_probe(struct pci_dev *pdev,
++ 	if (ret < 0)
++ 		goto free_wed_or_irq_vector;
++ 
+++	if (mt7915_wed_no_reset(dev))
+++		mt7915_pci_hif2_off();
+++
++ 	if (!ret) {
++ 		hif2 = mt7915_pci_init_hif2(pdev);
+++		if (hif2)
+++			mt7915_pci_hif_intx(hif2, true);
++ 
++ 		ret = pci_alloc_irq_vectors(pdev, 1, 1, PCI_IRQ_ALL_TYPES);
++ 		if (ret < 0) {
+-- 
+2.56.1
+

@@ -1,0 +1,21 @@
+# GX Group MT41P: on top of the parent's configs/g2425g-test.diffconfig, minus
+# the packages of device.sh DROP_PACKAGES. The parent's ci/build.sh merges them.
+CONFIG_TARGET_airoha_en7523_DEVICE_gxgroup_mt41p=y
+# An image that runs from RAM unpacks to more than U-Boot takes.
+# CONFIG_TARGET_ROOTFS_INITRAMFS is not set
+# CONFIG_PACKAGE_wpad-basic-mbedtls is not set
+# The LAN address: the one stock has, not 192.168.1.1, which most other routers
+# use. In failsafe mode, and through 98_mt41p-lan in normal use.
+CONFIG_TARGET_PREINIT_IP="192.168.201.1"
+CONFIG_TARGET_PREINIT_BROADCAST="192.168.201.255"
+# Raw access to the registers would reach the pin that holds the laser off.
+# CONFIG_KERNEL_DEVMEM is not set
+# CONFIG_BUSYBOX_CONFIG_DEVMEM is not set
+# The kernel says who built it and where. Without these two that is the user and the
+# name of the PC.
+CONFIG_KERNEL_BUILD_USER="builder"
+CONFIG_KERNEL_BUILD_DOMAIN="dttos"
+# Reads and writes the boot flags: /lib/upgrade/mt41p-bank.sh
+CONFIG_PACKAGE_uboot-envtools=y
+# Hardware NAT to WiFi, off until /etc/init.d/mt41p-wed is told to use it
+CONFIG_PACKAGE_kmod-airoha-wed=y

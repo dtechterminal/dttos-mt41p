@@ -1,0 +1,1600 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 09:09:20 +0530
+Subject: [PATCH] airoha: en7523: mt76 with support for the WED, off by default
+
+Compile the WED part of mt76 for this target. mt7915e uses it only with its
+parameter wed_enable=1, which is off as before, and only if kmod-airoha-wed is
+loaded and attaches. It needs no symbol from that module.
+
+What mt76 lacks for the MT7916 behind the hardware NAT of the EN7523:
+- 110: CTXD for the WED rings and TX flow control, from Sirherobrine23/mt76,
+  commit aeded7f471c0, by idiazraz, with what the stock firmware writes besides,
+  and again after a recovery.
+- 111: the real number of a station instead of 0x3ff, below 256. A number that a
+  flow in hardware may have had is only given to the same address in the same
+  network (interface and SSID) again, until the driver is loaded anew, and not
+  before a minute has passed. A client that comes back sooner takes another one, so
+  it can hold several. When all 256 are taken, new clients stay in software.
+- 112: the flows to a station leave the hardware when it is no longer
+  authorised, when it goes to another band or network of the router, and before
+  its number is free. If the hardware does not confirm it, the number is not
+  used again.
+- 113: a full reset of the chip with a WED attached. The chip goes into reset only
+  when the WED is idle. If it does not become idle, the chip is left alone and WiFi
+  stays off, until somebody writes 7 into sys_recovery again: nothing in mt76 starts
+  the next reset. After a reset no flow goes into the hardware until all stations and
+  keys of the band are in the chip again. Each step of a reset with a WED writes a
+  line into the kernel log.
+- 114: WiFi starts without the WED if the chip does not start with it.
+- 115: on a network with encryption a flow goes into the hardware only when the
+  chip has taken the pairwise key of the station.
+- 116: with a WED attached the marks of RED, the drop logic of the chip's firmware, are
+  sent again after a small reset and at each start of a band. Without a WED nothing is
+  sent.
+
+Nothing here limits what waits in the chip but the size of the token pool. With one
+client a ping beside a download with hardware flows took 45 to 46 ms on the router.
+
+mt76 has a fault of its own with the numbers after a full reset, also without a
+WED. It has a patch of its own, and so has the one with the packet numbers.
+
+With a WED attached mt76 has 4096 tokens for what the CPU sends and the WED the
+other 4096. Its queues use memory of the WED device, which is only given back
+when kmod-airoha-wed is removed.
+
+On the router on 2026-12-27: flows of one phone went through the hardware with the
+right data, and left it at once when it was thrown off, when the switch went off and at
+a firewall reload. Small resets work, also with flows. A full reset with the WED
+attached FREEZES THE ROUTER, see the patch with the driver for the WED.
+
+Since then, and not tried on the router: the marks of RED are sent again after a reset,
+a busy WED leads to one round and no more, and a band that does not start after a reset
+no longer keeps its flows waiting. Built with and without the define, and run on a PC
+with a made-up chip (tests/wed-stations and tests/wed-driver of dttos-mt41p).
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ package/kernel/mt76/Makefile                  |   7 +-
+ ...nd-TX-flow-control-for-WED-on-MT7916.patch | 174 ++++++++
+ ...al-station-numbers-for-WED-version-1.patch | 305 +++++++++++++
+ ...hardware-flows-when-a-station-leaves.patch | 137 ++++++
+ ...915-reset-the-chip-with-WED-attached.patch | 420 ++++++++++++++++++
+ ...rt-without-WED-when-it-fails-with-it.patch | 169 +++++++
+ ...re-flows-only-with-a-key-in-the-chip.patch | 165 +++++++
+ ...915-marks-of-RED-again-after-a-reset.patch |  86 ++++
+ 8 files changed, 1462 insertions(+), 1 deletion(-)
+ create mode 100644 package/kernel/mt76/patches/110-wifi-mt76-mt7915-enable-CTXD-and-TX-flow-control-for-WED-on-MT7916.patch
+ create mode 100644 package/kernel/mt76/patches/111-wifi-mt76-mt7915-real-station-numbers-for-WED-version-1.patch
+ create mode 100644 package/kernel/mt76/patches/112-wifi-mt76-remove-hardware-flows-when-a-station-leaves.patch
+ create mode 100644 package/kernel/mt76/patches/113-wifi-mt76-mt7915-reset-the-chip-with-WED-attached.patch
+ create mode 100644 package/kernel/mt76/patches/114-wifi-mt76-mt7915-start-without-WED-when-it-fails-with-it.patch
+ create mode 100644 package/kernel/mt76/patches/115-wifi-mt76-mt7915-hardware-flows-only-with-a-key-in-the-chip.patch
+ create mode 100644 package/kernel/mt76/patches/116-wifi-mt76-mt7915-marks-of-RED-again-after-a-reset.patch
+
+diff --git a/package/kernel/mt76/Makefile b/package/kernel/mt76/Makefile
+index 8fbc840..2c083d2 100644
+--- a/package/kernel/mt76/Makefile
++++ b/package/kernel/mt76/Makefile
+@@ -1,7 +1,7 @@
+ include $(TOPDIR)/rules.mk
+ 
+ PKG_NAME:=mt76
+-PKG_RELEASE:=1
++PKG_RELEASE:=3
+ 
+ PKG_LICENSE:=BSD-3-Clause-Clear
+ PKG_LICENSE_FILES:=
+@@ -484,6 +484,11 @@ ifdef CONFIG_PACKAGE_kmod-mt7915e
+     PKG_MAKE_FLAGS += CONFIG_MT798X_WMAC=y
+     NOSTDINC_FLAGS += -DCONFIG_MT798X_WMAC
+   endif
++  # The kernel has the pointer to a WED driver, kmod-airoha-wed the driver.
++  # Without the module mt7915e runs as if this was not set.
++  ifdef CONFIG_TARGET_airoha_en7523
++    NOSTDINC_FLAGS += -DCONFIG_NET_MEDIATEK_SOC_WED
++  endif
+ endif
+ ifdef CONFIG_PACKAGE_kmod-mt792x-common
+   PKG_MAKE_FLAGS += CONFIG_MT792x_LIB=m
+diff --git a/package/kernel/mt76/patches/110-wifi-mt76-mt7915-enable-CTXD-and-TX-flow-control-for-WED-on-MT7916.patch b/package/kernel/mt76/patches/110-wifi-mt76-mt7915-enable-CTXD-and-TX-flow-control-for-WED-on-MT7916.patch
+new file mode 100644
+index 0000000..f93c5ca
+--- /dev/null
++++ b/package/kernel/mt76/patches/110-wifi-mt76-mt7915-enable-CTXD-and-TX-flow-control-for-WED-on-MT7916.patch
+@@ -0,0 +1,174 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: idiazraz <muhammadrazman@gmail.com>
++Date: Thu, 5 Nov 2026 16:59:43 +0800
++Subject: [PATCH] wifi: mt76: mt7915: enable CTXD and TX flow control for WED on MT7916
++
++The vendor driver turns on CTXD for the WED rings 18/19 and TX flow control
++when WED is used. Without them the MT7916 stops taking WED frames after a few
++and the MCU times out.
++
++[Changed for the EN7523: only with WED version 1. Two more registers that the
++ stock driver of the GX Group MT41P writes in the same place, bits 16 to 23 of
++ the CTXD register and 0xd7038; what they mean is not known, and another board
++ works without. Everything is written again at the end of a recovery, as stock
++ does, and before the rings after a reset of the chip. The old values come back
++ when the driver is unloaded.]
++
++Taken from https://github.com/Sirherobrine23/mt76, commit aeded7f471c0.
++
++Signed-off-by: Matheus Sampaio Queiroga <srherobrine20@gmail.com>
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ mt7915/dma.c    | 55 +++++++++++++++++++++++++++++++++++++++++++++++++++++++
++ mt7915/mt7915.h | 19 +++++++++++++++++++
++ mt7915/regs.h   | 14 ++++++++++++++
++ 3 files changed, 88 insertions(+)
++
++--- a/mt7915/dma.c
+++++ b/mt7915/dma.c
++@@ -252,6 +252,55 @@ static void mt7915_dma_disable(struct mt7915_dev *dev, bool rst)
++ 	}
++ }
++ 
+++/* Note: the vendor driver of a board with WED version 1 turns on the CTXD for
+++ * the WED rings 18/19 and TX flow control. Without them the MT7916 stops taking
+++ * WED frames after a few and the MCU times out. It writes all of this when it
+++ * starts and again at the end of a recovery.
+++ */
+++static void mt7915_dma_wed_v1_config(struct mt7915_dev *dev)
+++{
+++	if (!mt7915_wed_is_v1(dev) || !is_mt7916(&dev->mt76))
+++		return;
+++
+++	if (!dev->wed_dma.saved) {
+++		dev->wed_dma.ext1 = mt76_rr(dev, MT_WFDMA0_GLO_CFG_EXT1);
+++		dev->wed_dma.ctxd = mt76_rr(dev, MT_WFDMA0_CTXD_CFG);
+++		dev->wed_dma.ctxd_unknown =
+++			mt76_rr(dev, MT_WFDMA_WED_CTXD_UNKNOWN);
+++		dev->wed_dma.saved = true;
+++	}
+++
+++	mt76_set(dev, MT_WFDMA_HOST_CONFIG, MT_WFDMA_HOST_CONFIG_WED);
+++	mt76_wr(dev, MT_WFDMA_WED_RING_CONTROL,
+++		FIELD_PREP(MT_WFDMA_WED_RING_CONTROL_TX0, 18) |
+++		FIELD_PREP(MT_WFDMA_WED_RING_CONTROL_TX1, 19) |
+++		FIELD_PREP(MT_WFDMA_WED_RING_CONTROL_RX1, 2));
+++
+++	mt76_set(dev, MT_WFDMA0_CTXD_CFG, MT_WFDMA0_CTXD_UNKNOWN);
+++	mt76_wr(dev, MT_WFDMA_WED_CTXD_UNKNOWN, 0xffff);
+++	mt76_rmw(dev, MT_WFDMA0_CTXD_CFG,
+++		 MT_WFDMA0_CTXD_CASCADE_NUM |
+++		 MT_WFDMA0_CTXD_BAND1_RING |
+++		 MT_WFDMA0_CTXD_BAND0_RING,
+++		 FIELD_PREP(MT_WFDMA0_CTXD_BAND1_RING, 19) |
+++		 MT_WFDMA0_CTXD_BAND1_EN |
+++		 FIELD_PREP(MT_WFDMA0_CTXD_BAND0_RING, 18) |
+++		 MT_WFDMA0_CTXD_BAND0_EN);
+++	mt76_set(dev, MT_WFDMA0_GLO_CFG_EXT1, MT_WFDMA0_GLO_CFG_EXT1_TX_FCTRL);
+++}
+++
+++/* The chip keeps its registers when only the driver is loaded again */
+++static void mt7915_dma_wed_v1_restore(struct mt7915_dev *dev)
+++{
+++	if (!dev->wed_dma.saved)
+++		return;
+++
+++	mt76_wr(dev, MT_WFDMA0_GLO_CFG_EXT1, dev->wed_dma.ext1);
+++	mt76_wr(dev, MT_WFDMA0_CTXD_CFG, dev->wed_dma.ctxd);
+++	mt76_wr(dev, MT_WFDMA_WED_CTXD_UNKNOWN, dev->wed_dma.ctxd_unknown);
+++	dev->wed_dma.saved = false;
+++}
+++
++ int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset)
++ {
++ 	struct mt76_dev *mdev = &dev->mt76;
++@@ -261,6 +310,8 @@ int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset)
++ 	if (dev->hif2)
++ 		hif1_ofs = MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0);
++ 
+++	mt7915_dma_wed_v1_config(dev);
+++
++ 	/* enable wpdma tx/rx */
++ 	if (!reset) {
++ 		mt76_set(dev, MT_WFDMA0_GLO_CFG,
++@@ -616,6 +667,9 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
++ 	mt7915_dma_disable(dev, force);
++ 	mt76_wed_dma_reset(&dev->mt76);
++ 
+++	/* before the WED rings of the chip are written */
+++	mt7915_dma_wed_v1_config(dev);
+++
++ 	/* reset hw queues */
++ 	for (i = 0; i < __MT_TXQ_MAX; i++) {
++ 		mt76_dma_reset_tx_queue(&dev->mt76, dev->mphy.q_tx[i]);
++@@ -650,6 +704,7 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
++ void mt7915_dma_cleanup(struct mt7915_dev *dev)
++ {
++ 	mt7915_dma_disable(dev, true);
+++	mt7915_dma_wed_v1_restore(dev);
++ 
++ 	mt76_dma_cleanup(&dev->mt76);
++ }
++--- a/mt7915/mt7915.h
+++++ b/mt7915/mt7915.h
++@@ -353,6 +353,14 @@ struct mt7915_dev {
++ 
++ 	bool vow_atf_en;
++ 
+++	/* registers that WED needs differently, as they were before */
+++	struct {
+++		bool saved;
+++		u32 ext1;
+++		u32 ctxd;
+++		u32 ctxd_unknown;
+++	} wed_dma;
+++
++ 	struct reset_control *rstc;
++ 	void __iomem *dcm;
++ 	void __iomem *sku;
++@@ -704,4 +712,15 @@ void mt7915_sta_add_debugfs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ int mt7915_mmio_wed_init(struct mt7915_dev *dev, void *pdev_ptr,
++ 			 bool pci, int *irq);
++ 
+++/* WED version 1: it only sends, and the firmware does not know of it */
+++static inline bool mt7915_wed_is_v1(struct mt7915_dev *dev)
+++{
+++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+++	return mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+++	       dev->mt76.mmio.wed.version == 1;
+++#else
+++	return false;
+++#endif
+++}
+++
++ #endif
++--- a/mt7915/regs.h
+++++ b/mt7915/regs.h
++@@ -604,6 +604,17 @@ enum offs_rev {
++ #define MT_WFDMA0_EXT0_CFG		MT_WFDMA0(0x2b0)
++ #define MT_WFDMA0_EXT0_RXWB_KEEP	BIT(10)
++ 
+++#define MT_WFDMA0_GLO_CFG_EXT1		MT_WFDMA0(0x2b4)
+++#define MT_WFDMA0_GLO_CFG_EXT1_TX_FCTRL	BIT(28)
+++
+++#define MT_WFDMA0_CTXD_CFG		MT_WFDMA0(0x2bc)
+++#define MT_WFDMA0_CTXD_UNKNOWN		GENMASK(23, 16)
+++#define MT_WFDMA0_CTXD_CASCADE_NUM	GENMASK(15, 12)
+++#define MT_WFDMA0_CTXD_BAND1_RING	GENMASK(11, 7)
+++#define MT_WFDMA0_CTXD_BAND1_EN		BIT(6)
+++#define MT_WFDMA0_CTXD_BAND0_RING	GENMASK(5, 1)
+++#define MT_WFDMA0_CTXD_BAND0_EN		BIT(0)
+++
++ #define MT_WFDMA0_PRI_DLY_INT_CFG0	MT_WFDMA0(0x2f0)
++ #define MT_WFDMA0_PRI_DLY_INT_CFG1	MT_WFDMA0(0x2f4)
++ #define MT_WFDMA0_PRI_DLY_INT_CFG2	MT_WFDMA0(0x2f8)
++@@ -647,6 +658,9 @@ enum offs_rev {
++ #define MT_WFDMA_WED_RING_CONTROL_TX1	GENMASK(12, 8)
++ #define MT_WFDMA_WED_RING_CONTROL_RX1	GENMASK(20, 16)
++ 
+++/* the vendor driver sets 0xffff with the CTXD, the meaning is not known */
+++#define MT_WFDMA_WED_CTXD_UNKNOWN	MT_WFDMA_EXT_CSR_PHYS(0x38)
+++
++ #define MT_WFDMA_EXT_CSR_HIF_MISC	MT_WFDMA_EXT_CSR_PHYS(0x44)
++ #define MT_WFDMA_EXT_CSR_HIF_MISC_BUSY	BIT(0)
++ 
+diff --git a/package/kernel/mt76/patches/111-wifi-mt76-mt7915-real-station-numbers-for-WED-version-1.patch b/package/kernel/mt76/patches/111-wifi-mt76-mt7915-real-station-numbers-for-WED-version-1.patch
+new file mode 100644
+index 0000000..10a72f2
+--- /dev/null
++++ b/package/kernel/mt76/patches/111-wifi-mt76-mt7915-real-station-numbers-for-WED-version-1.patch
+@@ -0,0 +1,305 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 12:00:00 +0530
++Subject: [PATCH] wifi: mt76: mt7915: real station numbers for WED version 1
++
++For the MT7916 the path to a station has the number 0x3ff, which leaves it to
++the firmware to find the station by its address. The hardware NAT of the EN7523
++has 8 bits for that number, so give it the one of the station, as is done for
++the MT7915 and as the stock firmware does.
++
++It can only be below 256. Give those numbers to stations and not to interfaces.
++mt76 usually gives a number to the next station at once. But a frame that waits
++in a ring of the WED has nothing but this number in it, and nothing tells when
++the last one is out. So a number that a flow in hardware may have had is only
++given to the same address in the same network again, until the driver is loaded
++anew. The network is the address of the interface and its name (SSID): a client
++that goes from the main to the guest network keeps its address, and so can
++somebody else who has seen it, but what is left of the old flow must not come
++out under the key of the guest network. When all 256 are taken, new pairs get a
++number that the WED cannot use. They work, but without the hardware NAT.
++
++Not even the same station gets its number back at once. A station that comes back
++has a new record in the chip, which is open from the association on and gets its
++key only at the end of the handshake. Neither our descriptors nor those of the
++stock firmware ask for encryption, the chip decides by the record. Whether it
++sends what is left of the old flow in the clear until then is not known, and
++nothing on a PC can tell. So the number rests for a minute after the station has
++left, and the station gets another one if it is back sooner. After the minute it is
++free for this station in this network alone, never for another one. The minute is
++an estimate: nothing tells how long a frame can wait.
++
++So one pair can hold several numbers. A station that leaves and comes back all the
++time takes a new one until its first has rested. When it does that every 30 seconds
++it holds 3 of the 256 for good, every 10 seconds 7, every 3 seconds 21.
++
++Hand out a path only for a station that is authorised, on a chip that is not in
++a reset, and while the WED runs. wed_paths counts the paths, for the next patch.
++It also goes up when a station gets a number that the hardware has seen before, so
++that this one is flushed as well when the station leaves, also when it never had
++a flow itself.
++
++With WED version 1 the numbers 256 to 271 are no longer kept for WDS: any
++station has its own number there. Nothing changes for version 2 and later.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ mt76.h          |   7 ++++
++ mt7915/main.c   | 116 +++++++++++++++++++++++++++++++++++++++++++++++++++++---
++ mt7915/mt7915.h |  21 ++++++++++
++ 3 files changed, 139 insertions(+), 5 deletions(-)
++
++--- a/mt76.h
+++++ b/mt76.h
++@@ -471,6 +471,13 @@ struct mt76_wcid {
++ 	struct list_head poll_list;
++ 
++ 	struct mt76_wcid *def_wcid;
+++
+++	/* WED version 1: whether flows in hardware may send to this station,
+++	 * how many may have been told to, and how many of these are out again
+++	 */
+++	bool wed_path;
+++	atomic_t wed_paths;
+++	int wed_flushed;
++ };
++ 
++ struct mt76_txq {
++--- a/mt7915/main.c
+++++ b/mt7915/main.c
++@@ -2,6 +2,7 @@
++ /* Copyright (C) 2020 MediaTek Inc. */
++ 
++ #include <linux/etherdevice.h>
+++#include <linux/jhash.h>
++ #include <linux/platform_device.h>
++ #include <linux/pci.h>
++ #include <linux/module.h>
++@@ -204,7 +205,7 @@ static void mt7915_init_bitrate_mask(struct ieee80211_vif *vif)
++ static bool mt7915_wed_wds_active(struct mt7915_dev *dev)
++ {
++ 	return mtk_wed_device_active(&dev->mt76.mmio.wed) &&
++-	       !is_mt7915(&dev->mt76);
+++	       !is_mt7915(&dev->mt76) && !mt7915_wed_is_v1(dev);
++ }
++ 
++ static bool mt7915_wcid_is_wds(int idx)
++@@ -223,6 +224,10 @@ static int mt7915_wcid_alloc(struct mt7915_dev *dev, int size)
++ 	u32 *mask = dev->mt76.wcid_mask;
++ 	int idx;
++ 
+++	/* the numbers that WED can use are for stations */
+++	if (mt7915_wed_is_v1(dev))
+++		return __mt76_wcid_alloc(mask, MT7915_WED_V1_WCID_NUM, size);
+++
++ 	if (!mt7915_wed_wds_active(dev))
++ 		return mt76_wcid_alloc(mask, size);
++ 
++@@ -233,6 +238,79 @@ static int mt7915_wcid_alloc(struct mt7915_dev *dev, int size)
++ 	return idx;
++ }
++ 
+++/* Frames that WED has sent to a station that is gone may still wait in a ring,
+++ * with nothing but its number in them, and nothing tells when the last one is
+++ * out. The chip sends them with the key that the number has then. So with WED
+++ * version 1 a number that the hardware has seen is only for the same address in
+++ * the same network again: whoever comes to the guest network with the address of
+++ * a station of the main one must not get what is left of it.
+++ * And it is not for the same station at once: its new record in the chip has no
+++ * key until the handshake is over, so what is left might go out in the clear.
+++ * A station that finds no number gets one that WED cannot use.
+++ */
+++static int mt7915_wcid_sta_alloc(struct mt7915_dev *dev,
+++				 struct ieee80211_vif *vif,
+++				 struct ieee80211_sta *sta)
+++{
+++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+++	u32 ssid_hash = jhash(vif->cfg.ssid, vif->cfg.ssid_len, 0);
+++	struct mt7915_wcid_owner *owner = dev->wed_wcid_owner;
+++	u32 *mask = dev->mt76.wcid_mask;
+++	int i, idx = -1;
+++
+++	for (i = 0; mt7915_wed_is_v1(dev) && i < MT7915_WED_V1_WCID_NUM; i++) {
+++		if (mask[i / 32] & BIT(i % 32))
+++			continue;
+++
+++		if (!test_bit(i, dev->wed_wcid_used)) {
+++			if (idx < 0)
+++				idx = i;
+++		} else if (ether_addr_equal(owner[i].sta, sta->addr) &&
+++			   ether_addr_equal(owner[i].bss, vif->addr) &&
+++			   owner[i].ssid_hash == ssid_hash &&
+++			   ktime_get_boottime_seconds() >= owner[i].hold) {
+++			idx = i;
+++			break;
+++		}
+++	}
+++
+++	if (idx >= 0) {
+++		mt76_wcid_mask_set(mask, idx);
+++		ether_addr_copy(owner[idx].sta, sta->addr);
+++		ether_addr_copy(owner[idx].bss, vif->addr);
+++		owner[idx].ssid_hash = ssid_hash;
+++
+++		return idx;
+++	}
+++
+++	if (mt7915_wed_is_v1(dev))
+++		dev_info_once(dev->mt76.dev,
+++			      "WED: no number left, new stations go without\n");
+++#endif
+++
+++	return mt7915_wcid_alloc(dev, MT7915_WTBL_STA);
+++}
+++
+++/* Its record in the chip has ended */
+++void mt7915_wcid_hold(struct mt7915_dev *dev, int idx)
+++{
+++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+++	if (idx < MT7915_WED_V1_WCID_NUM)
+++		dev->wed_wcid_owner[idx].hold = ktime_get_boottime_seconds() +
+++						MT7915_WED_V1_WCID_HOLD;
+++#endif
+++}
+++
+++static bool mt7915_wcid_wed_used(struct mt7915_dev *dev, int idx)
+++{
+++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+++	return idx < MT7915_WED_V1_WCID_NUM &&
+++	       test_bit(idx, dev->wed_wcid_used);
+++#else
+++	return false;
+++#endif
+++}
+++
++ static int mt7915_add_interface(struct ieee80211_hw *hw,
++ 				struct ieee80211_vif *vif)
++ {
++@@ -826,7 +904,7 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
++ 	    test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags))
++ 		idx = mt7915_wcid_wds_alloc(dev);
++ 	if (idx < 0)
++-		idx = mt7915_wcid_alloc(dev, MT7915_WTBL_STA);
+++		idx = mt7915_wcid_sta_alloc(dev, vif, sta);
++ 	if (idx < 0)
++ 		return -ENOSPC;
++ 
++@@ -835,6 +913,10 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
++ 	msta->vif = mvif;
++ 	msta->rx_off_owner = NULL;
++ 	msta->wcid.sta_disabled = 1;
+++	msta->wcid.wed_path = false;
+++	/* the hardware may know the number from before a reset of the chip */
+++	if (mt7915_wcid_wed_used(dev, idx))
+++		atomic_inc(&msta->wcid.wed_paths);
++ 	msta->wcid.idx = idx;
++ 	msta->wcid.phy_idx = ext_phy;
++ 	msta->jiffies = jiffies;
++@@ -1014,12 +1096,16 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
++ 		mt7915_drop_other_sta(dev, vif, sta);
++ 		ret = mt7915_mcu_add_sta(dev, vif, sta, CONN_STATE_PORT_SECURE,
++ 					 false);
++-		if (!ret)
+++		if (!ret) {
++ 			msta->conn_state = CONN_STATE_PORT_SECURE;
+++			WRITE_ONCE(msta->wcid.wed_path, true);
+++		}
++ 
++ 		return ret;
++ 
++ 	case MT76_STA_EVENT_DISASSOC:
+++		WRITE_ONCE(msta->wcid.wed_path, false);
+++
++ 		mutex_lock(&dev->mt76.mutex);
++ 		for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++)
++ 			mt7915_mac_twt_teardown_flow(dev, msta, i);
++@@ -1070,6 +1156,8 @@ void mt7915_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
++ 		list_del_init(&msta->rc_list);
++ 	spin_unlock_bh(&mdev->sta_poll_lock);
++ 
+++	mt7915_wcid_hold(dev, msta->wcid.idx);
+++
++ 	/* Wait for a poller that moved the station to its private list. */
++ 	synchronize_rcu();
++ }
++@@ -2105,7 +2193,22 @@ mt7915_net_fill_forward_path(struct ieee80211_hw *hw,
++ 	if (!mtk_wed_device_active(wed))
++ 		return -ENODEV;
++ 
++-	if (is_mt7915(&dev->mt76)) {
+++	if (mt7915_wed_is_v1(dev)) {
+++		if (!READ_ONCE(wed->running) || msta->wcid.idx > 0xff ||
+++		    test_bit(MT76_RESET, &dev->mphy.state))
+++			return -EIO;
+++
+++		/* Before the check. Who takes the station away clears wed_path
+++		 * and then looks at wed_paths.
+++		 */
+++		atomic_inc(&msta->wcid.wed_paths);
+++		set_bit(msta->wcid.idx, dev->wed_wcid_used);
+++		smp_mb();
+++		if (!READ_ONCE(msta->wcid.wed_path) ||
+++		    rcu_access_pointer(dev->mt76.wcid[msta->wcid.idx]) !=
+++		    &msta->wcid)
+++			return -EIO;
+++	} else if (is_mt7915(&dev->mt76)) {
++ 		if (msta->wcid.idx > 0xff)
++ 			return -EIO;
++ 	} else if (test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags) &&
++@@ -2118,8 +2221,11 @@ mt7915_net_fill_forward_path(struct ieee80211_hw *hw,
++ 	path->mtk_wdma.wdma_idx = wed->wdma_idx;
++ 	path->mtk_wdma.bss = mvif->mt76.idx;
++ 	path->mtk_wdma.queue = phy->mt76->band_idx;
+++	/* 0x3ff leaves it to the firmware to find the station. The hardware
+++	 * NAT in front of WED version 1 has no room for that number.
+++	 */
++ 	if (test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid.flags) ||
++-	    is_mt7915(&dev->mt76))
+++	    is_mt7915(&dev->mt76) || mt7915_wed_is_v1(dev))
++ 		path->mtk_wdma.wcid = msta->wcid.idx;
++ 	else
++ 		path->mtk_wdma.wcid = 0x3ff;
++--- a/mt7915/mt7915.h
+++++ b/mt7915/mt7915.h
++@@ -16,6 +16,13 @@
++ #define MT7915_WTBL_STA			(MT7915_WTBL_RESERVED - \
++ 					 MT7915_MAX_INTERFACES)
++ 
+++/* WED version 1: the hardware NAT has 8 bits for the number of a station */
+++#define MT7915_WED_V1_WCID_NUM		256
+++/* Seconds after a station has left, before its number may be used again. An
+++ * estimate, nobody knows how long a frame can wait in a ring.
+++ */
+++#define MT7915_WED_V1_WCID_HOLD		60
+++
++ #define MT7915_WATCHDOG_TIME		(HZ / 10)
++ #define MT7915_RESET_TIMEOUT		(30 * HZ)
++ 
++@@ -361,6 +368,19 @@ struct mt7915_dev {
++ 		u32 ctxd_unknown;
++ 	} wed_dma;
++ 
+++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+++	/* numbers that a flow in hardware may have had, for whom, the station
+++	 * and the network, and until when not even for them
+++	 */
+++	DECLARE_BITMAP(wed_wcid_used, MT7915_WED_V1_WCID_NUM);
+++	struct mt7915_wcid_owner {
+++		u8 sta[ETH_ALEN] __aligned(2);
+++		u8 bss[ETH_ALEN] __aligned(2);
+++		u32 ssid_hash;
+++		time64_t hold;
+++	} wed_wcid_owner[MT7915_WED_V1_WCID_NUM];
+++#endif
+++
++ 	struct reset_control *rstc;
++ 	void __iomem *dcm;
++ 	void __iomem *sku;
++@@ -667,6 +687,7 @@ void mt7915_mac_write_txwi(struct mt76_dev *dev, __le32 *txwi,
++ 			   struct ieee80211_key_conf *key,
++ 			   enum mt76_txq_id qid, u32 changed);
++ void mt7915_mac_set_timing(struct mt7915_phy *phy);
+++void mt7915_wcid_hold(struct mt7915_dev *dev, int idx);
++ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
++ 		       struct ieee80211_sta *sta);
++ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
+diff --git a/package/kernel/mt76/patches/112-wifi-mt76-remove-hardware-flows-when-a-station-leaves.patch b/package/kernel/mt76/patches/112-wifi-mt76-remove-hardware-flows-when-a-station-leaves.patch
+new file mode 100644
+index 0000000..aad0624
+--- /dev/null
++++ b/package/kernel/mt76/patches/112-wifi-mt76-remove-hardware-flows-when-a-station-leaves.patch
+@@ -0,0 +1,137 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 12:00:00 +0530
++Subject: [PATCH] wifi: mt76: remove hardware flows when a station leaves
++
++A flow in the hardware NAT sends to the number of a station for as long as
++packets of it arrive, also when the station has left. If the number then goes to
++another station, that one gets packets that are not for it, encrypted with its
++own key.
++
++Ask the WED to remove the flows
++- when the station is no longer authorised, also when it stays associated.
++  mac80211 takes its key out next, and does so before mt76 hears of the
++  disassociation.
++- when it has come up on another band or in another network of this router.
++  mt76 then ends the old record in the chip at once, but mac80211 may keep the
++  old station for minutes.
++- when it is disassociated, while the firmware still has its record.
++- before its number is free. When the hardware does not confirm it, the number is
++  not given out again until the chip is reset, which removes all flows.
++
++wed_flushed says up to which path the flows are out. A flag "may have flows" would
++not do: a path that is handed out while the flush is still at work, for example
++with the next key, would be forgotten when the flush clears the flag, and the flow
++would outlive its station. A second flush at the same time, from the other band,
++does no harm either.
++
++An interface that goes down needs no call of its own: mac80211 removes all of
++its stations first, and there are no flows in hardware to a group address.
++
++Only the WED driver for the EN7523 has this operation (wcid_flush).
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ mac80211.c    | 12 ++++++++++++
++ mt76.h        |  1 +
++ mt7915/main.c |  7 ++++++-
++ wed.c         | 27 +++++++++++++++++++++++++++
++ 4 files changed, 46 insertions(+), 1 deletion(-)
++
++--- a/mac80211.c
+++++ b/mac80211.c
++@@ -1881,6 +1881,11 @@ mt76_sta_teardown(struct mt76_phy *phy, struct ieee80211_vif *vif,
++ 
++ 	mt76_wcid_cleanup(dev, wcid);
++ 
+++	if (mt76_wed_wcid_flush(dev, wcid)) {
+++		dev_err(dev->dev, "number %d stays unused until a reset\n", idx);
+++		return;
+++	}
+++
++ 	mt76_wcid_mask_clear(dev->wcid_mask, idx);
++ }
++ 
++@@ -1985,6 +1990,13 @@ int mt76_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 	    new_state == IEEE80211_STA_NOTEXIST)
++ 		mt76_sta_remove(phy, vif, sta);
++ 
+++	/* No longer authorised, or on its way out: the hardware must not send
+++	 * to it either, and its key is removed next.
+++	 */
+++	if (old_state == IEEE80211_STA_AUTHORIZED &&
+++	    new_state == IEEE80211_STA_ASSOC)
+++		mt76_wed_wcid_flush(dev, (struct mt76_wcid *)sta->drv_priv);
+++
++ 	if (!dev->drv->sta_event)
++ 		return 0;
++ 
++--- a/mt76.h
+++++ b/mt76.h
++@@ -1369,6 +1369,7 @@ void mt76_wed_release_rx_buf(struct mtk_wed_device *wed);
++ void mt76_wed_offload_disable(struct mtk_wed_device *wed);
++ void mt76_wed_reset_complete(struct mtk_wed_device *wed);
++ void mt76_wed_dma_reset(struct mt76_dev *dev);
+++int mt76_wed_wcid_flush(struct mt76_dev *dev, struct mt76_wcid *wcid);
++ int mt76_wed_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 			  struct net_device *netdev, enum tc_setup_type type,
++ 			  void *type_data);
++--- a/mt7915/main.c
+++++ b/mt7915/main.c
++@@ -957,6 +957,8 @@ __mt7915_drop_sta(void *ptr, u8 *mac, struct ieee80211_vif *vif)
++ 		return;
++ 
++ 	msta = (struct mt7915_sta *)sta->drv_priv;
+++	/* it has moved to another band or network of ours */
+++	mt76_wed_wcid_flush(&data->dev->mt76, &msta->wcid);
++ 	mt7915_mcu_add_sta(data->dev, vif, sta, CONN_STATE_DISCONNECT, false);
++ 	msta->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
++ 	msta->wcid.sta_disabled = 1;
++@@ -1104,7 +1106,10 @@ int mt7915_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
++ 		return ret;
++ 
++ 	case MT76_STA_EVENT_DISASSOC:
++-		WRITE_ONCE(msta->wcid.wed_path, false);
+++		/* while the firmware still knows the station; if it fails,
+++		 * mt76_sta_teardown() tries again and keeps the number
+++		 */
+++		mt76_wed_wcid_flush(&dev->mt76, &msta->wcid);
++ 
++ 		mutex_lock(&dev->mt76.mutex);
++ 		for (i = 0; i < ARRAY_SIZE(msta->twt.flow); i++)
++--- a/wed.c
+++++ b/wed.c
++@@ -217,6 +217,33 @@ int mt76_wed_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ }
++ EXPORT_SYMBOL_GPL(mt76_wed_net_setup_tc);
++ 
+++/* Takes the flows to a station out of the hardware and lets no new ones in.
+++ * Only when this returns 0 may its number go to another station. May sleep.
+++ */
+++int mt76_wed_wcid_flush(struct mt76_dev *dev, struct mt76_wcid *wcid)
+++{
+++	int ret = 0, paths;
+++
+++	WRITE_ONCE(wcid->wed_path, false);
+++	/* A path that is being handed out is counted before it looks. One that
+++	 * comes during the flush stays counted for the next.
+++	 */
+++	smp_mb();
+++	paths = atomic_read(&wcid->wed_paths);
+++	if (paths == READ_ONCE(wcid->wed_flushed))
+++		return 0;
+++
+++#ifdef mtk_wed_device_wcid_flush
+++	if (mtk_wed_device_active(&dev->mmio.wed))
+++		ret = mtk_wed_device_wcid_flush(&dev->mmio.wed, wcid->idx);
+++#endif
+++	if (!ret)
+++		WRITE_ONCE(wcid->wed_flushed, paths);
+++
+++	return ret;
+++}
+++EXPORT_SYMBOL_GPL(mt76_wed_wcid_flush);
+++
++ void mt76_wed_dma_reset(struct mt76_dev *dev)
++ {
++ 	struct mt76_mmio *mmio = &dev->mmio;
+diff --git a/package/kernel/mt76/patches/113-wifi-mt76-mt7915-reset-the-chip-with-WED-attached.patch b/package/kernel/mt76/patches/113-wifi-mt76-mt7915-reset-the-chip-with-WED-attached.patch
+new file mode 100644
+index 0000000..0d89d66
+--- /dev/null
++++ b/package/kernel/mt76/patches/113-wifi-mt76-mt7915-reset-the-chip-with-WED-attached.patch
+@@ -0,0 +1,420 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 12:00:00 +0530
++Subject: [PATCH] wifi: mt76: mt7915: reset the chip with WED attached
++
++The small recovery stops the WED before it resets the DMA of the chip, the full
++reset does not. Stop it there too. That also takes the flows out of the
++hardware, which would otherwise send to station numbers that are given out
++again after the reset.
++
++To stop the DMA is not enough. The WED asks the chip for its interrupts and rings
++by itself. When the chip is in reset then, there may be no answer, and that could
++stop the bus and both CPUs with it. So all of it ends here: first the flows and the
++DMA of the WED, then the DMA of the chip, then the interrupts, agents and the
++polling of the WED (chip_reset). The chip is only reset when the WED says that it is
++idle. Each wait has an end. The hardware NAT may only send when the chip has its
++firmware back.
++
++This does not work yet. A full reset with a WED froze the router on 2026-12-27, before
++these changes and with them, the second time from a healthy state without traffic.
++The cause is not known. Without a WED the full reset works.
++
++If the WED stays busy, the chip is left alone and there is no WiFi. The driver keeps
++that in mind (recovery.wed_busy): the firmware gets no command any more, and mt76
++would answer each command that is refused with the next full reset, for as long as
++mac80211 or somebody else tries. Only 7 in sys_recovery tries it again. mac80211 has
++closed the interfaces by then, so WiFi needs "wifi up" after a try that worked.
++
++Each step of a reset with a WED writes a line into the kernel log. When the router
++stops again, the last line on the serial console shows where. Without a WED there
++is no line and nothing else changes.
++
++The chip has forgotten all stations and keys after a full reset, and mac80211
++adds them again while packets already flow. So hand out no path to a band until
++it says that it is done (reconfig_complete). Otherwise a new flow goes to a
++station that is no longer in the chip, to one that got its old number, or to one
++without a key. Only a band that is up gets that call, so only that one waits. If the
++band does not start again there is no such call either: then mt7915_start() ends the
++waiting, and the band no longer counts as up. WiFi through the CPU does not depend on
++this.
++
++A number that was in use at the reset rests for a minute like one whose station
++has left. So the stations have other numbers after it: what waited in the packet
++buffer during the reset must not find a new record without a key.
++
++And leave the interrupts for a chip without WED off. After the reset the driver
++switched them on in addition to those of the WED, but it only clears the ones of
++the WED. The chip would keep its interrupt line on, and the handler of the PCIe
++port would run again and again. That this happens is from reading the code, it
++has not been seen.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ mt7915/debugfs.c |  3 ++
++ mt7915/dma.c     | 37 +++++++++++++++++++++++-
++ mt7915/mac.c     | 85 ++++++++++++++++++++++++++++++++++++++++++++++++++++----
++ mt7915/main.c    | 13 +++++++++
++ mt7915/mt7915.h  | 18 ++++++++++++
++ mt7915/regs.h    |  2 ++
++ 6 files changed, 152 insertions(+), 6 deletions(-)
++
++--- a/mt7915/debugfs.c
+++++ b/mt7915/debugfs.c
++@@ -90,6 +90,9 @@ mt7915_sys_recovery_set(struct file *file, const char __user *user_buf,
++ 
++ 	/* enable full chip reset */
++ 	case SER_SET_RECOVER_FULL:
+++		if (mt7915_mac_full_reset_retry(dev))
+++			break;
+++
++ 		mt76_set(dev, MT_WFDMA0_MCU_HOST_INT_ENA, MT_MCU_CMD_WDT_MASK);
++ 		ret = mt7915_mcu_set_ser(dev, 1, 3, band);
++ 		if (ret)
++--- a/mt7915/dma.c
+++++ b/mt7915/dma.c
++@@ -638,6 +638,36 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2)
++ 	return 0;
++ }
++ 
+++/* Before the chip goes into a full reset with a WED. When a unit asks for
+++ * something in the chip then, there may be no answer, and that could stop the bus.
+++ * First what comes from the hardware NAT, then the DMA of the chip, the same order
+++ * as in a small reset, then all the rest of the WED. Returns only when the WED is
+++ * idle, or with an error. After an error the chip must not be reset.
+++ */
+++int mt7915_dma_wed_off(struct mt7915_dev *dev)
+++{
+++	int ret = 0;
+++
+++	mtk_wed_device_stop(&dev->mt76.mmio.wed);
+++#ifdef mtk_wed_device_chip_reset
+++	mt7915_wed_reset_step(dev, "no flows, DMA of the WED is off");
+++	mt7915_dma_disable(dev, false);
+++	if (!mt76_poll_msec(dev, MT_WFDMA0_GLO_CFG,
+++			    MT_WFDMA0_GLO_CFG_TX_DMA_BUSY |
+++			    MT_WFDMA0_GLO_CFG_RX_DMA_BUSY, 0, 100))
+++		dev_warn(dev->mt76.dev, "DMA of the chip is busy: %08x\n",
+++			 mt76_rr(dev, MT_WFDMA0_GLO_CFG));
+++	mt7915_wed_reset_step(dev, "DMA of the chip is off");
+++
+++	if (mtk_wed_device_chip_reset(&dev->mt76.mmio.wed, false))
+++		ret = -EBUSY;
+++	/* the interrupt is off now, and this was the last one */
+++	tasklet_kill(&dev->mt76.irq_tasklet);
+++#endif
+++
+++	return ret;
+++}
+++
++ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
++ {
++ 	struct mt76_phy *mphy_ext = dev->mt76.phys[MT_BAND1];
++@@ -658,8 +688,11 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
++ 		mt76_queue_rx_cleanup(dev, &dev->mt76.q_rx[i]);
++ 
++ 	/* reset wfsys */
++-	if (force)
+++	if (force) {
+++		mt7915_wed_reset_step(dev, "the chip goes into reset");
++ 		mt7915_wfsys_reset(dev);
+++		mt7915_wed_reset_step(dev, "the chip is out of reset");
+++	}
++ 
++ 	if (mtk_wed_device_active(wed))
++ 		mtk_wed_device_dma_reset(wed);
++@@ -696,7 +729,9 @@ int mt7915_dma_reset(struct mt7915_dev *dev, bool force)
++ 		mt76_rmw(dev, MT_WFDMA0_EXT0_CFG, MT_WFDMA0_EXT0_RXWB_KEEP,
++ 			 MT_WFDMA0_EXT0_RXWB_KEEP);
++ 
+++	mt7915_wed_reset_step(dev, "the rings are set");
++ 	mt7915_dma_enable(dev, !force);
+++	mt7915_wed_reset_step(dev, "DMA and interrupts are on");
++ 
++ 	return 0;
++ }
++--- a/mt7915/mac.c
+++++ b/mt7915/mac.c
++@@ -1363,6 +1363,24 @@ mt7915_mac_restart(struct mt7915_dev *dev)
++ 	}
++ 	napi_disable(&dev->mt76.tx_napi);
++ 
+++	/* neither the WED nor the hardware NAT behind it may use the chip now */
+++	if (mtk_wed_device_active(&mdev->mmio.wed)) {
+++		ret = mt7915_dma_wed_off(dev);
+++		if (ret) {
+++			/* From here on the firmware gets no command. Each one
+++			 * that is refused would ask for the next full reset.
+++			 */
+++			WRITE_ONCE(dev->recovery.wed_busy, true);
+++			dev_err(mdev->dev,
+++				"no reset of the chip with a busy WED, WiFi stays off\n");
+++			mt76_for_each_q_rx(mdev, i) {
+++				if (mdev->q_rx[i].ndesc)
+++					napi_enable(&dev->mt76.napi[i]);
+++			}
+++			goto out;
+++		}
+++	}
+++
++ 	/* token reinit */
++ 	mt76_connac2_tx_token_put(&dev->mt76);
++ 	idr_init(&dev->mt76.token);
++@@ -1385,7 +1403,14 @@ mt7915_mac_restart(struct mt7915_dev *dev)
++ 	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
++ 	clear_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state);
++ 
++-	mt76_wr(dev, MT_INT_MASK_CSR, dev->mt76.mmio.irqmask);
+++	/* The interrupts of a PCIe chip come through the WED, which has its own
+++	 * mask and was started above. Nobody would clear those from here, and
+++	 * the interrupt line would stay on.
+++	 */
+++	if (mtk_wed_device_active(&mdev->mmio.wed) && !is_mt798x(mdev))
+++		mt76_wr(dev, MT_INT_MASK_CSR, 0);
+++	else
+++		mt76_wr(dev, MT_INT_MASK_CSR, dev->mt76.mmio.irqmask);
++ 	mt76_wr(dev, MT_INT_SOURCE_CSR, ~0);
++ 
++ 	if (dev->hif2) {
++@@ -1408,6 +1433,7 @@ mt7915_mac_restart(struct mt7915_dev *dev)
++ 	ret = mt7915_mcu_init_firmware(dev);
++ 	if (ret)
++ 		goto out;
+++	mt7915_wed_reset_step(dev, "the firmware is loaded");
++ 
++ 	/* set the necessary init items */
++ 	ret = mt7915_mcu_set_eeprom(dev);
++@@ -1478,11 +1504,12 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
++ 	struct mt7915_twt_flow *flow, *tmp;
++ 	struct mt76_phy *ext_phy;
++ 	struct mt7915_phy *phy2;
++-	int i;
+++	int i, ret;
++ 
++ 	ext_phy = dev->mt76.phys[MT_BAND1];
++ 	phy2 = ext_phy ? ext_phy->priv : NULL;
++ 
+++	mt7915_wed_reset_step(dev, "full reset begins");
++ 	dev->recovery.hw_full_reset = true;
++ 
++ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
++@@ -1500,13 +1527,30 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
++ 	wiphy_unlock(mt76_hw(dev)->wiphy);
++ 
++ 	mutex_lock(&dev->mt76.mutex);
+++	/* Before mt7915_mac_restart() takes all flows out. Only a band that is
+++	 * up gets a mt7915_reconfig_complete(), which ends this.
+++	 */
+++	if (test_bit(MT76_STATE_RUNNING, &dev->mphy.state))
+++		WRITE_ONCE(dev->phy.wed_hold, true);
+++	if (phy2 && test_bit(MT76_STATE_RUNNING, &ext_phy->state))
+++		WRITE_ONCE(phy2->wed_hold, true);
+++
++ 	for (i = 0; i < 10; i++) {
++-		if (!mt7915_mac_restart(dev))
+++		ret = mt7915_mac_restart(dev);
+++		/* a WED that did not stop will not do so in the next round */
+++		if (!ret || READ_ONCE(dev->recovery.wed_busy))
++ 			break;
++ 	}
++ 
++-	if (i == 10)
+++	if (ret)
++ 		dev_err(dev->mt76.dev, "chip full reset failed\n");
+++#ifdef mtk_wed_device_chip_reset
+++	/* The hardware NAT may send again. New flows still wait for wed_hold. */
+++	else if (mtk_wed_device_active(&dev->mt76.mmio.wed))
+++		mtk_wed_device_chip_reset(&dev->mt76.mmio.wed, true);
+++#endif
+++	if (!ret)
+++		mt7915_wed_reset_step(dev, "full reset done");
++ 
++ 	if (dev->rdd2_phy)
++ 		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
++@@ -1515,6 +1559,13 @@ mt7915_mac_full_reset(struct mt7915_dev *dev)
++ 	if (phy2)
++ 		phy2->omac_mask = 0;
++ 
+++	/* The records of all stations have ended, and new ones have no key at
+++	 * first.
+++	 */
+++	for (i = 0; i < MT7915_WED_V1_WCID_NUM; i++)
+++		if (dev->mt76.wcid_mask[i / 32] & BIT(i % 32))
+++			mt7915_wcid_hold(dev, i);
+++
++ 	mt76_reset_device(&dev->mt76);
++ 	ieee80211_iterate_active_interfaces_atomic(mt76_hw(dev),
++ 						   IEEE80211_IFACE_SKIP_SDATA_NOT_IN_DRIVER,
++@@ -1616,6 +1667,9 @@ void mt7915_mac_full_reset_queue(struct mt7915_dev *dev)
++ {
++ 	lockdep_assert_held(&dev->mt76.lock);
++ 
+++	if (READ_ONCE(dev->recovery.wed_busy))
+++		return;
+++
++ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
++ 	dev->recovery.restart = true;
++ 	wake_up(&dev->mt76.mcu.wait);
++@@ -1623,6 +1677,25 @@ void mt7915_mac_full_reset_queue(struct mt7915_dev *dev)
++ 	wake_up(&dev->reset_wait);
++ }
++ 
+++/* After a full reset that was called off nothing in the driver starts the next
+++ * one. Somebody has to ask for it. False when there was no such reset.
+++ */
+++bool mt7915_mac_full_reset_retry(struct mt7915_dev *dev)
+++{
+++	bool retry;
+++
+++	spin_lock_bh(&dev->mt76.lock);
+++	retry = dev->recovery.hw_init_done && !dev->recovery.restart &&
+++		READ_ONCE(dev->recovery.wed_busy);
+++	if (retry) {
+++		WRITE_ONCE(dev->recovery.wed_busy, false);
+++		mt7915_mac_full_reset_queue(dev);
+++	}
+++	spin_unlock_bh(&dev->mt76.lock);
+++
+++	return retry;
+++}
+++
++ /* system error recovery */
++ void mt7915_mac_reset_work(struct work_struct *work)
++ {
++@@ -1685,6 +1758,7 @@ void mt7915_mac_reset_work(struct work_struct *work)
++ 	napi_disable(&dev->mt76.tx_napi);
++ 
++ 
+++	mt7915_wed_reset_step(dev, "small reset begins");
++ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
++ 		mtk_wed_device_stop(&dev->mt76.mmio.wed);
++ 
++@@ -1716,6 +1790,7 @@ void mt7915_mac_reset_work(struct work_struct *work)
++ 		clear_bit(MT76_RESET, &phy2->mt76->state);
++ 
++ 	mt7915_mac_reset_napi_enable(dev);
+++	mt7915_wed_reset_step(dev, "small reset done");
++ 
++ 	ieee80211_wake_queues(mt76_hw(dev));
++ 	if (ext_phy)
++@@ -1815,7 +1890,7 @@ void mt7915_reset(struct mt7915_dev *dev)
++ 	if (!dev->recovery.hw_init_done)
++ 		goto out;
++ 
++-	if (dev->recovery.hw_full_reset)
+++	if (dev->recovery.hw_full_reset || READ_ONCE(dev->recovery.wed_busy))
++ 		goto out;
++ 
++ 	/* wm/wa exception: do full recovery */
++--- a/mt7915/main.c
+++++ b/mt7915/main.c
++@@ -100,10 +100,19 @@ out:
++ static int mt7915_start(struct ieee80211_hw *hw)
++ {
++ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+++	struct mt7915_phy *phy = mt7915_hw_phy(hw);
++ 	int ret;
++ 
++ 	mutex_lock(&dev->mt76.mutex);
++ 	ret = mt7915_run(hw);
+++	if (ret) {
+++		/* After a full reset that did not end the band still counts as
+++		 * up, and its flows still wait. mac80211 closes it now, without
+++		 * mt7915_stop() and mt7915_reconfig_complete().
+++		 */
+++		clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+++		WRITE_ONCE(phy->wed_hold, false);
+++	}
++ 	mutex_unlock(&dev->mt76.mutex);
++ 
++ 	return ret;
++@@ -121,6 +130,7 @@ static void mt7915_stop(struct ieee80211_hw *hw, bool suspend)
++ 	mt76_testmode_reset(phy->mt76, true);
++ 
++ 	clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
+++	WRITE_ONCE(phy->wed_hold, false);
++ 
++ 	if (phy != &dev->phy) {
++ 		mt76_connac_mcu_set_pm(&dev->mt76, phy->mt76->band_idx, 1);
++@@ -2200,6 +2210,8 @@ mt7915_net_fill_forward_path(struct ieee80211_hw *hw,
++ 
++ 	if (mt7915_wed_is_v1(dev)) {
++ 		if (!READ_ONCE(wed->running) || msta->wcid.idx > 0xff ||
+++		    READ_ONCE(phy->wed_hold) ||
+++		    READ_ONCE(dev->recovery.hw_full_reset) ||
++ 		    test_bit(MT76_RESET, &dev->mphy.state))
++ 			return -EIO;
++ 
++@@ -2247,6 +2259,7 @@ mt7915_reconfig_complete(struct ieee80211_hw *hw,
++ {
++ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
++ 
+++	WRITE_ONCE(phy->wed_hold, false);
++ 	ieee80211_wake_queues(hw);
++ 	ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
++ 				     MT7915_WATCHDOG_TIME);
++--- a/mt7915/mt7915.h
+++++ b/mt7915/mt7915.h
++@@ -254,6 +254,10 @@ struct mt7915_phy {
++ 	struct mt76_channel_state state_ts;
++ 
++ 	bool counter_reset;
+++	/* after a full reset, until the stations have their records and keys in
+++	 * the chip again: no flows in hardware to this band
+++	 */
+++	bool wed_hold;
++ 	bool sku_limit_en:1;
++ 	bool sku_path_en:1;
++ 
++@@ -309,6 +313,8 @@ struct mt7915_dev {
++ 		bool hw_full_reset;
++ 		bool hw_init_done;
++ 		bool restart;
+++		/* the last full reset was called off, see mt7915_mac_restart() */
+++		bool wed_busy;
++ 	} recovery;
++ 
++ 	/* protects coredump data */
++@@ -523,11 +529,13 @@ int mt7915_dma_init(struct mt7915_dev *dev, struct mt7915_phy *phy2);
++ void mt7915_dma_prefetch(struct mt7915_dev *dev);
++ void mt7915_dma_cleanup(struct mt7915_dev *dev);
++ int mt7915_dma_reset(struct mt7915_dev *dev, bool force);
+++int mt7915_dma_wed_off(struct mt7915_dev *dev);
++ int mt7915_dma_start(struct mt7915_dev *dev, bool reset, bool wed_reset);
++ int mt7915_txbf_init(struct mt7915_dev *dev);
++ void mt7915_init_txpower(struct mt7915_phy *phy);
++ void mt7915_reset(struct mt7915_dev *dev);
++ void mt7915_mac_full_reset_queue(struct mt7915_dev *dev);
+++bool mt7915_mac_full_reset_retry(struct mt7915_dev *dev);
++ int mt7915_run(struct ieee80211_hw *hw);
++ int mt7915_mcu_init(struct mt7915_dev *dev);
++ int mt7915_mcu_init_firmware(struct mt7915_dev *dev);
++@@ -652,6 +660,16 @@ static inline u16 mt7915_eeprom_size(struct mt7915_dev *dev)
++ void mt7915_dual_hif_set_irq_mask(struct mt7915_dev *dev, bool write_reg,
++ 				  u32 clear, u32 set);
++ 
+++/* A reset with a WED attached says where it is: when the router stops, the last
+++ * line on the console is what is left.
+++ */
+++#define mt7915_wed_reset_step(_dev, _what)					\
+++	do {									\
+++		if (mtk_wed_device_active(&(_dev)->mt76.mmio.wed))		\
+++			dev_info((_dev)->mt76.dev, "reset with WED: %s\n",	\
+++				 _what);					\
+++	} while (0)
+++
++ static inline void mt7915_irq_enable(struct mt7915_dev *dev, u32 mask)
++ {
++ 	if (dev->hif2)
++--- a/mt7915/regs.h
+++++ b/mt7915/regs.h
++@@ -594,7 +594,9 @@ enum offs_rev {
++ 
++ #define MT_WFDMA0_GLO_CFG		MT_WFDMA0(0x208)
++ #define MT_WFDMA0_GLO_CFG_TX_DMA_EN	BIT(0)
+++#define MT_WFDMA0_GLO_CFG_TX_DMA_BUSY	BIT(1)
++ #define MT_WFDMA0_GLO_CFG_RX_DMA_EN	BIT(2)
+++#define MT_WFDMA0_GLO_CFG_RX_DMA_BUSY	BIT(3)
++ #define MT_WFDMA0_GLO_CFG_OMIT_TX_INFO	BIT(28)
++ #define MT_WFDMA0_GLO_CFG_OMIT_RX_INFO	BIT(27)
++ #define MT_WFDMA0_GLO_CFG_OMIT_RX_INFO_PFET2	BIT(21)
+diff --git a/package/kernel/mt76/patches/114-wifi-mt76-mt7915-start-without-WED-when-it-fails-with-it.patch b/package/kernel/mt76/patches/114-wifi-mt76-mt7915-start-without-WED-when-it-fails-with-it.patch
+new file mode 100644
+index 0000000..3b77621
+--- /dev/null
++++ b/package/kernel/mt76/patches/114-wifi-mt76-mt7915-start-without-WED-when-it-fails-with-it.patch
+@@ -0,0 +1,169 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 09:05:52 +0530
++Subject: [PATCH] wifi: mt76: mt7915: start without WED when it fails with it
++
++With WED the interrupts and the data of the chip go through another block. When
++that does not work, the firmware does not answer, the probe fails and there is
++no WiFi at all. Try once more without WED then, as if wed_enable was off. The
++first try gives back what it took: that is what the group of managed resources
++is for.
++
++For that the first try must also stop the hardware. mt7915_init_hardware() left
++the DMA and the NAPI contexts of a device behind that was freed next, when
++something failed after the DMA was set up. It now does what
++mt7915_register_device() does after a later error.
++
++The memory of the queues belongs to the WED device and stays until its module is
++removed. Without wed_enable, or when no WED attaches, the first try is the only
++one. Not tried on hardware.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ mt7915/init.c | 51 ++++++++++++++++++++++++++++++---------------------
++ mt7915/pci.c  | 37 ++++++++++++++++++++++++++++++++++---
++ 2 files changed, 64 insertions(+), 24 deletions(-)
++
++--- a/mt7915/init.c
+++++ b/mt7915/init.c
++@@ -901,6 +901,23 @@ int mt7915_global_wcid_init(struct mt7915_dev *dev)
++ 	return 0;
++ }
++ 
+++static void mt7915_stop_hardware(struct mt7915_dev *dev)
+++{
+++	int i;
+++
+++	mt76_for_each_q_rx(&dev->mt76, i) {
+++		if (!mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
+++			napi_disable(&dev->mt76.napi[i]);
+++	}
+++	mt7915_mcu_exit(dev);
+++	mt76_connac2_tx_token_put(&dev->mt76);
+++	mt7915_dma_cleanup(dev);
+++	tasklet_disable(&dev->mt76.irq_tasklet);
+++
+++	if (is_mt798x(&dev->mt76))
+++		mt7986_wmac_disable(dev);
+++}
+++
++ static int
++ mt7915_init_hardware(struct mt7915_dev *dev, struct mt7915_phy *phy2)
++ {
++@@ -917,19 +934,28 @@ mt7915_init_hardware(struct mt7915_dev *dev, struct mt7915_phy *phy2)
++ 
++ 	ret = mt7915_mcu_init(dev);
++ 	if (ret)
++-		return ret;
+++		goto stop_hw;
++ 
++ 	ret = mt7915_eeprom_init(dev);
++ 	if (ret < 0)
++-		return ret;
+++		goto stop_hw;
++ 
++ 	if (dev->cal) {
++ 		ret = mt7915_mcu_apply_group_cal(dev);
++ 		if (ret)
++-			return ret;
+++			goto stop_hw;
++ 	}
++ 
++-	return mt7915_global_wcid_init(dev);
+++	ret = mt7915_global_wcid_init(dev);
+++	if (ret)
+++		goto stop_hw;
+++
+++	return 0;
+++
+++stop_hw:
+++	mt7915_stop_hardware(dev);
+++
+++	return ret;
++ }
++ 
++ void mt7915_set_stream_vht_txbf_caps(struct mt7915_phy *phy)
++@@ -1271,23 +1297,6 @@ static void mt7915_unregister_ext_phy(struct mt7915_dev *dev)
++ 	ieee80211_free_hw(mphy->hw);
++ }
++ 
++-static void mt7915_stop_hardware(struct mt7915_dev *dev)
++-{
++-	int i;
++-
++-	mt76_for_each_q_rx(&dev->mt76, i) {
++-		if (!mt76_queue_is_wed_rro(&dev->mt76.q_rx[i]))
++-			napi_disable(&dev->mt76.napi[i]);
++-	}
++-	mt7915_mcu_exit(dev);
++-	mt76_connac2_tx_token_put(&dev->mt76);
++-	mt7915_dma_cleanup(dev);
++-	tasklet_disable(&dev->mt76.irq_tasklet);
++-
++-	if (is_mt798x(&dev->mt76))
++-		mt7986_wmac_disable(dev);
++-}
++-
++ static void mt7915_set_hw_init_done(struct mt7915_dev *dev, bool done)
++ {
++ 	spin_lock_bh(&dev->mt76.lock);
++--- a/mt7915/pci.c
+++++ b/mt7915/pci.c
++@@ -100,8 +100,9 @@ static int mt7915_pci_hif2_probe(struct pci_dev *pdev)
++ 	return 0;
++ }
++ 
++-static int mt7915_pci_probe(struct pci_dev *pdev,
++-			    const struct pci_device_id *id)
+++static int __mt7915_pci_probe(struct pci_dev *pdev,
+++			      const struct pci_device_id *id, bool try_wed,
+++			      bool *wed)
++ {
++ 	struct mt7915_hif *hif2 = NULL;
++ 	struct mt7915_dev *dev;
++@@ -136,7 +137,8 @@ static int mt7915_pci_probe(struct pci_dev *pdev,
++ 	mdev = &dev->mt76;
++ 	mt7915_wfsys_reset(dev);
++ 
++-	ret = mt7915_mmio_wed_init(dev, pdev, true, &irq);
+++	ret = try_wed ? mt7915_mmio_wed_init(dev, pdev, true, &irq) : 0;
+++	*wed = mtk_wed_device_active(&mdev->mmio.wed);
++ 	if (ret < 0)
++ 		goto free_wed_or_irq_vector;
++ 
++@@ -203,6 +205,35 @@ free_device:
++ 	return ret;
++ }
++ 
+++/* WiFi must not depend on WED. A chip that does not start with it gets a second
+++ * chance without, as if wed_enable was off.
+++ */
+++static int mt7915_pci_probe(struct pci_dev *pdev,
+++			    const struct pci_device_id *id)
+++{
+++	bool wed = false;
+++	void *grp;
+++	int ret;
+++
+++	grp = devres_open_group(&pdev->dev, NULL, GFP_KERNEL);
+++	if (!grp)
+++		return -ENOMEM;
+++
+++	ret = __mt7915_pci_probe(pdev, id, true, &wed);
+++	if (!ret) {
+++		devres_remove_group(&pdev->dev, grp);
+++		return 0;
+++	}
+++
+++	if (!wed)
+++		return ret;
+++
+++	dev_err(&pdev->dev, "no start with WED (%d), trying without\n", ret);
+++	devres_release_group(&pdev->dev, grp);
+++
+++	return __mt7915_pci_probe(pdev, id, false, &wed);
+++}
+++
++ static void mt7915_hif_remove(struct pci_dev *pdev)
++ {
++ 	struct mt7915_hif *hif = pci_get_drvdata(pdev);
+diff --git a/package/kernel/mt76/patches/115-wifi-mt76-mt7915-hardware-flows-only-with-a-key-in-the-chip.patch b/package/kernel/mt76/patches/115-wifi-mt76-mt7915-hardware-flows-only-with-a-key-in-the-chip.patch
+new file mode 100644
+index 0000000..7b3c591
+--- /dev/null
++++ b/package/kernel/mt76/patches/115-wifi-mt76-mt7915-hardware-flows-only-with-a-key-in-the-chip.patch
+@@ -0,0 +1,165 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 12:00:00 +0530
++Subject: [PATCH] wifi: mt76: mt7915: hardware flows only with a key in the chip
++
++When the chip does not take a key, because the cipher is not supported or the
++firmware does not answer, mac80211 encrypts by itself and tells hostapd that all
++is well. The station is authorised, and everything that the CPU sends to it is
++encrypted. A flow in hardware does not pass mac80211: its frames would go out in
++the clear, or with whatever key the record had before.
++
++So on a network where somebody has set a key, hand out a path only for a station
++whose pairwise key the chip has taken. When the key is removed or changed, or
++when setting it fails, take the flows out as well. Before a new key mac80211
++always removes the old one, so a rekeying ends the flows for a moment. They come
++back by themselves.
++
++"Taken" means that the firmware has answered the command. mt76 does not look at
++a status in that answer, and neither does this.
++
++An open network has no key and gets its flows without one. If an interface once
++had keys and becomes an open network without being made anew, it goes without
++flows in hardware.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ mt76.h          |  3 +++
++ mt7915/main.c   | 39 ++++++++++++++++++++++++++++++++++++---
++ mt7915/mt7915.h |  5 +++++
++ wed.c           | 12 ++++++++++--
++ 4 files changed, 54 insertions(+), 5 deletions(-)
++
++--- a/mt76.h
+++++ b/mt76.h
++@@ -478,6 +478,8 @@ struct mt76_wcid {
++ 	bool wed_path;
++ 	atomic_t wed_paths;
++ 	int wed_flushed;
+++	/* the chip has taken the pairwise key of this station */
+++	bool wed_key;
++ };
++ 
++ struct mt76_txq {
++@@ -1370,6 +1372,7 @@ void mt76_wed_offload_disable(struct mtk_wed_device *wed);
++ void mt76_wed_reset_complete(struct mtk_wed_device *wed);
++ void mt76_wed_dma_reset(struct mt76_dev *dev);
++ int mt76_wed_wcid_flush(struct mt76_dev *dev, struct mt76_wcid *wcid);
+++int __mt76_wed_wcid_flush(struct mt76_dev *dev, struct mt76_wcid *wcid);
++ int mt76_wed_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
++ 			  struct net_device *netdev, enum tc_setup_type type,
++ 			  void *type_data);
++--- a/mt7915/main.c
+++++ b/mt7915/main.c
++@@ -488,9 +488,9 @@ out:
++ 	return ret;
++ }
++ 
++-static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
++-			  struct ieee80211_vif *vif, struct ieee80211_sta *sta,
++-			  struct ieee80211_key_conf *key)
+++static int __mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+++			    struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+++			    struct ieee80211_key_conf *key)
++ {
++ 	struct mt7915_dev *dev = mt7915_hw_dev(hw);
++ 	struct mt7915_phy *phy = mt7915_hw_phy(hw);
++@@ -563,6 +563,36 @@ out:
++ 	return err;
++ }
++ 
+++/* When the chip does not take a key, mac80211 encrypts by itself and reports
+++ * success. Nobody would do that for flows in hardware: they would go out in the
+++ * clear or with an old key. So they need a pairwise key that the chip has.
+++ */
+++static int mt7915_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+++			  struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+++			  struct ieee80211_key_conf *key)
+++{
+++	struct mt7915_vif *mvif = (struct mt7915_vif *)vif->drv_priv;
+++	struct mt7915_dev *dev = mt7915_hw_dev(hw);
+++	struct mt76_wcid *wcid;
+++	int err;
+++
+++	if (cmd == SET_KEY)
+++		WRITE_ONCE(mvif->wed_crypto, true);
+++
+++	err = __mt7915_set_key(hw, cmd, vif, sta, key);
+++	if (!sta || !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
+++		return err;
+++
+++	wcid = &((struct mt7915_sta *)sta->drv_priv)->wcid;
+++	WRITE_ONCE(wcid->wed_key, cmd == SET_KEY && !err);
+++	if (!READ_ONCE(wcid->wed_key) &&
+++	    __mt76_wed_wcid_flush(&dev->mt76, wcid))
+++		dev_err(dev->mt76.dev, "number %d is without a key, the hardware may still send to it\n",
+++			wcid->idx);
+++
+++	return err;
+++}
+++
++ static int mt7915_set_sar_specs(struct ieee80211_hw *hw,
++ 				const struct cfg80211_sar_specs *sar)
++ {
++@@ -924,6 +954,7 @@ int mt7915_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
++ 	msta->rx_off_owner = NULL;
++ 	msta->wcid.sta_disabled = 1;
++ 	msta->wcid.wed_path = false;
+++	msta->wcid.wed_key = false;
++ 	/* the hardware may know the number from before a reset of the chip */
++ 	if (mt7915_wcid_wed_used(dev, idx))
++ 		atomic_inc(&msta->wcid.wed_paths);
++@@ -2222,6 +2253,8 @@ mt7915_net_fill_forward_path(struct ieee80211_hw *hw,
++ 		set_bit(msta->wcid.idx, dev->wed_wcid_used);
++ 		smp_mb();
++ 		if (!READ_ONCE(msta->wcid.wed_path) ||
+++		    (READ_ONCE(mvif->wed_crypto) &&
+++		     !READ_ONCE(msta->wcid.wed_key)) ||
++ 		    rcu_access_pointer(dev->mt76.wcid[msta->wcid.idx]) !=
++ 		    &msta->wcid)
++ 			return -EIO;
++--- a/mt7915/mt7915.h
+++++ b/mt7915/mt7915.h
++@@ -198,6 +198,11 @@ struct mt7915_vif {
++ 	struct mt7915_sta sta;
++ 	struct mt7915_phy *phy;
++ 
+++	/* Somebody has set a key here, whether the chip could take it or not.
+++	 * Never cleared: at worst an open network goes without hardware flows.
+++	 */
+++	bool wed_crypto;
+++
++ 	struct ieee80211_tx_queue_params queue_params[IEEE80211_NUM_ACS];
++ 	struct cfg80211_bitrate_mask bitrate_mask;
++ 
++--- a/wed.c
+++++ b/wed.c
++@@ -221,10 +221,18 @@ EXPORT_SYMBOL_GPL(mt76_wed_net_setup_tc);
++  * Only when this returns 0 may its number go to another station. May sleep.
++  */
++ int mt76_wed_wcid_flush(struct mt76_dev *dev, struct mt76_wcid *wcid)
+++{
+++	WRITE_ONCE(wcid->wed_path, false);
+++
+++	return __mt76_wed_wcid_flush(dev, wcid);
+++}
+++EXPORT_SYMBOL_GPL(mt76_wed_wcid_flush);
+++
+++/* For a caller that has cleared what mt7915_net_fill_forward_path() looks at */
+++int __mt76_wed_wcid_flush(struct mt76_dev *dev, struct mt76_wcid *wcid)
++ {
++ 	int ret = 0, paths;
++ 
++-	WRITE_ONCE(wcid->wed_path, false);
++ 	/* A path that is being handed out is counted before it looks. One that
++ 	 * comes during the flush stays counted for the next.
++ 	 */
++@@ -242,7 +250,7 @@ int mt76_wed_wcid_flush(struct mt76_dev *dev, struct mt76_wcid *wcid)
++ 
++ 	return ret;
++ }
++-EXPORT_SYMBOL_GPL(mt76_wed_wcid_flush);
+++EXPORT_SYMBOL_GPL(__mt76_wed_wcid_flush);
++ 
++ void mt76_wed_dma_reset(struct mt76_dev *dev)
++ {
+diff --git a/package/kernel/mt76/patches/116-wifi-mt76-mt7915-marks-of-RED-again-after-a-reset.patch b/package/kernel/mt76/patches/116-wifi-mt76-mt7915-marks-of-RED-again-after-a-reset.patch
+new file mode 100644
+index 0000000..c324540
+--- /dev/null
++++ b/package/kernel/mt76/patches/116-wifi-mt76-mt7915-marks-of-RED-again-after-a-reset.patch
+@@ -0,0 +1,86 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: dttos <dttos@localhost>
++Date: Sun, 27 Dec 2026 18:00:00 +0530
++Subject: [PATCH] wifi: mt76: mt7915: send the marks of RED again after a reset
++
++Packets of the hardware NAT come to the chip past the queues of mac80211. With a WED
++attached mt76 switches on the drop logic of the firmware (RED) for them, and sends its
++two marks, once, when the firmware starts.
++
++Whether a small reset takes the marks away was not measured. Send them again at the end
++of one, and whenever a band starts, that is also after a full reset. Only with a WED of
++version 1 and an MT7916. Nobody waits for an answer, and an error is only logged.
++
++This does not make the waiting time shorter. With RED on, one phone on 5 GHz and flows
++in hardware, a ping beside a download took 45 to 46 ms on the router on 2026-12-27. With
++more stations it was not measured. Nothing in this driver limits what waits in the chip.
++
++That the marks are sent again was tested on a PC with a made-up firmware
++(tests/wed-driver of dttos-mt41p), not on the router.
++
++Co-Authored-By: Claude Code <noreply@anthropic.com>
++---
++ mt7915/mac.c    |  1 +
++ mt7915/main.c   |  2 ++
++ mt7915/mcu.c    | 18 ++++++++++++++++++
++ mt7915/mt7915.h |  1 +
++ 4 files changed, 22 insertions(+)
++
++--- a/mt7915/mac.c
+++++ b/mt7915/mac.c
++@@ -1798,6 +1798,7 @@ void mt7915_mac_reset_work(struct work_struct *work)
++ 
++ 	/* a template that starts a countdown reads the TSF */
++ 	mt7915_update_beacons(dev);
+++	mt7915_mcu_restore_red(dev);
++ 
++ 	mutex_unlock(&dev->mt76.mutex);
++ 
++--- a/mt7915/main.c
+++++ b/mt7915/main.c
++@@ -112,6 +112,8 @@ static int mt7915_start(struct ieee80211_hw *hw)
++ 		 */
++ 		clear_bit(MT76_STATE_RUNNING, &phy->mt76->state);
++ 		WRITE_ONCE(phy->wed_hold, false);
+++	} else {
+++		mt7915_mcu_restore_red(dev);
++ 	}
++ 	mutex_unlock(&dev->mt76.mutex);
++ 
++--- a/mt7915/mcu.c
+++++ b/mt7915/mcu.c
++@@ -2998,6 +2998,24 @@ static int mt7915_mcu_set_red(struct mt7915_dev *dev, bool enabled)
++ 				 MCU_WA_PARAM_RED, enabled, 0);
++ }
++ 
+++/* mt76 sends the marks of RED once, when the firmware starts. Whether a small reset
+++ * takes them away was not measured. So send them again after one, and whenever a
+++ * band starts. Nobody waits for an answer. WiFi works without them, so an error is
+++ * only logged.
+++ */
+++void mt7915_mcu_restore_red(struct mt7915_dev *dev)
+++{
+++	int ret;
+++
+++	if (!mt7915_wed_is_v1(dev) || !is_mt7916(&dev->mt76))
+++		return;
+++
+++	ret = mt7915_red_set_watermark(dev);
+++	if (ret)
+++		dev_warn(dev->mt76.dev,
+++			 "the marks of RED were not sent again: %d\n", ret);
+++}
+++
++ int mt7915_mcu_init_firmware(struct mt7915_dev *dev)
++ {
++ 	int ret;
++--- a/mt7915/mt7915.h
+++++ b/mt7915/mt7915.h
++@@ -646,6 +646,7 @@ int mt7915_mcu_rdd_background_enable(struct mt7915_phy *phy,
++ int mt7915_mcu_wed_wa_tx_stats(struct mt7915_dev *dev, u16 wcid);
++ int mt7915_mcu_rf_regval(struct mt7915_dev *dev, u32 regidx, u32 *val, bool set);
++ int mt7915_mcu_wa_cmd(struct mt7915_dev *dev, int cmd, u32 a1, u32 a2, u32 a3);
+++void mt7915_mcu_restore_red(struct mt7915_dev *dev);
++ int mt7915_mcu_fw_log_2_host(struct mt7915_dev *dev, u8 type, u8 ctrl);
++ int mt7915_mcu_fw_dbg_ctrl(struct mt7915_dev *dev, u32 module, u8 level);
++ int mt7915_mcu_fw_debug_set(struct mt7915_dev *dev, u8 type, bool load);
+-- 
+2.56.1
+

@@ -1,0 +1,4 @@
+# The WiFi driver says so when it gives the chip up with the WED attached
+if [ "$ACTION" = change ] && [ "$MT7915_CHIP" = lost ]; then
+	"${WED_ROOT:-}/etc/init.d/mt41p-wed" chip_lost
+fi

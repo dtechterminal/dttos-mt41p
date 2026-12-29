@@ -1,0 +1,18 @@
+#!/bin/sh
+# Hardware NAT is on by default (the owner's choice, 2026-12-27): the image has
+# "on" in /etc/econet-ppe, and fw4's flowtable has to point at the hardware.
+#
+# Once only. The marker is the one the web UI sets with any choice of its own,
+# so that a later sysupgrade does not undo it. A choice that is already there
+# is left alone. With the packet engine off, fw4 uses the software by itself.
+[ "$(uci -q get system.@system[0].g2425g_ppe_default)" = 1 ] && exit 0
+s='firewall.@defaults[0]'
+uci -q get "$s" >/dev/null || exit 0
+if [ "$(uci -q get "$s.flow_offloading")" != 0 ] && [ -z "$(uci -q get "$s.flow_offloading_hw")" ]; then
+	uci set "$s.flow_offloading=1"
+	uci set "$s.flow_offloading_hw=1"
+	uci commit firewall
+fi
+uci set system.@system[0].g2425g_ppe_default=1
+uci commit system
+exit 0

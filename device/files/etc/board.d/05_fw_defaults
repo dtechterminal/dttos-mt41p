@@ -1,0 +1,2 @@
+# Empty on purpose. The one of uboot-envtools copies all of U-Boot's environment
+# into files anybody on the router can read. Here it holds the router's identity.

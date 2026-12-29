@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sun, 27 Dec 2026 02:53:27 +0530
+Subject: [PATCH] airoha: en7523: MT41P: fibre nodes, switched off
+
+Describe the receiving half of the fibre side: the bus and the optics chip,
+the PON PHY, and the receive-only monitor of the GPON MAC. All nodes are
+disabled and their drivers are in no image, so the router works as before.
+The test modules switch them on by hand.
+
+The laser's pin stays with its hog. No node names it, and none selects the
+pin group that would take it over.
+
+Never run on the router.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+---
+ .../linux/airoha/dts/en7523-gxgroup-mt41p.dts | 66 +++++++++++++++++++
+ 1 file changed, 66 insertions(+)
+
+diff --git a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+index ec76b58..7173cdc 100644
+--- a/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
++++ b/target/linux/airoha/dts/en7523-gxgroup-mt41p.dts
+@@ -238,6 +238,11 @@
+ 						#address-cells = <1>;
+ 						#size-cells = <1>;
+ 
++						/* optics: what stock copies to 7570_bob.conf */
++						laser_cal: calibration@60000 {
++							reg = <0x60000 0xa0>;
++						};
++
+ 						eeprom_art: eeprom@c0000 {
+ 							reg = <0xc0000 0x1000>;
+ 						};
+@@ -247,3 +252,64 @@
+ 		};
+ 	};
+ };
++
++/*
++ * The fibre receiver. Every node is switched off and no driver for them is in
++ * the image: nothing uses this unless somebody loads the test modules by hand,
++ * see notes/fibre.md in the MT41P's repository.
++ *
++ * There is no "tx-disable-gpios" and no pin group here on purpose. The hog
++ * above keeps GPIO 16, and with it the laser off. The chip's pin group "pon"
++ * would take the pin away from it.
++ */
++/ {
++	/* likely: the divider stock writes gives 100 kHz with it */
++	sif_clock: sif-clock {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <20000000>;
++		status = "disabled";
++	};
++
++	i2c@1fbf8000 {
++		compatible = "airoha,en7523-i2c";
++		reg = <0x1fbf8000 0x100>;
++		clocks = <&sif_clock>;
++		clock-frequency = <100000>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++		status = "disabled";
++
++		bosa: optical-frontend@70 {
++			compatible = "airoha,en7571";
++			reg = <0x70>;
++			#optical-frontend-cells = <0>;
++			nvmem-cells = <&laser_cal>;
++			nvmem-cell-names = "calibration";
++		};
++	};
++
++	pon_phy: pon-phy@1faf0000 {
++		compatible = "airoha,en7523-xpon-phy";
++		reg = <0x1faf0000 0x5000>, <0x1fb00000 0x1000>, <0x1fa20000 0x400>;
++		reg-names = "pcs", "scu", "chip-scu";
++		resets = <&scu EN7523_XPON_PHY_RST>;
++		reset-names = "phy";
++		airoha,rx-sd-inverted;
++		#phy-cells = <0>;
++		status = "disabled";
++	};
++
++	gpon-rxmon@1fb64000 {
++		compatible = "gxgroup,mt41p-gpon-rxmon";
++		reg = <0x1fb64000 0x1000>, <0x1fb00000 0x1000>,
++		      <0x1fbf0200 0x80>, <0x1fa20218 0x4>;
++		reg-names = "mac", "scu", "gpio", "pinmux";
++		resets = <&scu EN7523_XPON_MAC_RST>;
++		reset-names = "mac";
++		phys = <&pon_phy>;
++		phy-names = "xpon";
++		optical-frontends = <&bosa>;
++		status = "disabled";
++	};
++};
