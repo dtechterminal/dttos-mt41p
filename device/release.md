@@ -54,7 +54,7 @@ The whole list: [features and their state](https://github.com/dtechterminal/dtto
 
 **First install:** the [steps in the README](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/README.md#install), all of them, in that order.
 
-**Upgrade:** save a backup of the settings on your PC, take the cable of the box with the Internet out, keep a computer on the LAN, then use `sysupgrade` with the `sysupgrade.bin` file ([step 10](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/README.md#10-upgrade)). The web UI does not offer a pre-release. Do not pull the plug meanwhile. If the power does go, stock should come up: on the router it did after a hard reset in the middle of the upgrade, on a PC after a power cut at each of many moments. Then install again from stock: until that is done, stock's program for the fibre does not start.
+**Upgrade:** save a backup of the settings on your PC, take the cable of the box with the Internet out, keep a computer on the LAN, then use `sysupgrade` with the `sysupgrade.bin` file ([step 10](https://github.com/dtechterminal/dttos-mt41p/blob/v2026.12.1/README.md#10-upgrade)). The web UI offers a newer release, too, but that way was tried on a PC only. This release is not signed: the web UI warns about that, and never installs it by itself. Do not pull the plug meanwhile. If the power does go, stock should come up: on the router it did after a hard reset in the middle of the upgrade, on a PC after a power cut at each of many moments. Then install again from stock: until that is done, stock's program for the fibre does not start.
 
 ### Source, licences and names
 

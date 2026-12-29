@@ -317,8 +317,9 @@ ssh root@192.168.201.1 'sysupgrade /tmp/up.bin'
 
 `sysupgrade -n` does not keep the settings.
 
-The web UI does not offer a pre-release. *(`sysupgrade` on the command line: done, with and
-without the settings. From the web UI: on a PC only.)*
+The web UI offers a newer release, too. v2026.12.1 is not signed: the web UI warns about that, and
+never installs it by itself. *(`sysupgrade` on the command line: done, with and without the settings.
+From the web UI: on a PC only.)*
 
 ### 11. Back to the stock firmware
 
