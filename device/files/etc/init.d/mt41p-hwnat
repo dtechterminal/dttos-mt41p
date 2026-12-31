@@ -9,6 +9,9 @@
 # log of the old kernel in RAM. Only the third in a row counts as a hang.
 # Without the driver for that log nobody knows: that counts as a hang, too.
 # The parent's watchdog restarts the router when it runs but passes no traffic.
+# When the gateway is away for long it does so once with the hardware NAT still on, and
+# leaves /etc/econet-ppe.outage. That mark goes when the hardware NAT is switched off, or
+# the next time would count as the second. A shutdown leaves it: that restart is one.
 
 START=18
 STOP=10
@@ -18,6 +21,7 @@ ROOT=${HWNAT_ROOT:-}
 STATE=$ROOT/etc/econet-ppe
 RUNNING=$STATE.running
 CUTS=$STATE.cuts
+OUTAGE=$STATE.outage
 LOG=$ROOT/etc/econet-ppe-recovery.log
 CHECKED=$ROOT/var/run/mt41p-hwnat
 PSTORE=$ROOT/sys/fs/pstore
@@ -27,7 +31,7 @@ SWITCH=$ROOT/sys/module/airoha_eth/parameters/ppe
 give_up() {
 	echo off >"$STATE.new" && mv "$STATE.new" "$STATE"
 	echo "boot: PPE disabled: $1" >>"$LOG"
-	rm -f "$RUNNING" "$CUTS"
+	rm -f "$RUNNING" "$CUTS" "$OUTAGE"
 	sync
 	logger -t mt41p-hwnat "$1: hardware NAT is off"
 }
@@ -62,7 +66,7 @@ last_run_ok() {
 allowed() {
 	[ -e "$SWITCH" ] || return 1
 	if [ "$(cat "$STATE")" != on ]; then
-		rm -f "$RUNNING" "$CUTS"
+		rm -f "$RUNNING" "$CUTS" "$OUTAGE"
 		return 1
 	fi
 	# What the hardware sends on passes by the queues of SQM. Connections that

@@ -63,7 +63,7 @@ This is a modified build based on OpenWrt. **It is not an official OpenWrt build
 The source of these files is in the archive `...-sources.tar` (what the build has downloaded) and in
 
 - [this repository](https://github.com/dtechterminal/dttos-mt41p) at the tag of this release,
-- [DTTOS-wrt-main](https://github.com/dtechterminal/DTTOS-wrt-main) at the commit in the file `parent.lock` of that tag (branch `feat/airoha-en7523`),
+- [DTTOS-wrt-main](https://github.com/dtechterminal/DTTOS-wrt-main) at the commit in the file `parent.lock` of that tag (branch `main`),
 - [OpenWrt](https://github.com/openwrt/openwrt) at `b1a5dd519a2a62de7b2103972f7fe102ef279925`,
 - the package feeds, as pinned in the parent's `configs/feeds.conf`: [packages](https://github.com/openwrt/packages) `6660c30523693f7c229b70366b642b6d54fa2082`, [luci](https://github.com/openwrt/luci) `39d730bd1e6a32f8503e93ae5248e7ffdb13b86c`, [routing](https://github.com/openwrt/routing) `235caee63b9e170eb9241166d48fb9f7b6f7a1ae`, [telephony](https://github.com/openwrt/telephony) `06feffc2c154993f555b43756ef7db6dd7e58225`, [video](https://github.com/openwrt/video) `dcc17f1e849233246aac8f3233e0a2e04213f993`, and the web UI [luci-cortex](https://github.com/dtechterminal/luci-cortex) `7321857138e521f821f0a1f684a945595bd6b820`.
 

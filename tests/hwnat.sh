@@ -94,6 +94,20 @@ router_start nolog
 is "and two more: off" "N off" "$(got)"
 
 fresh on
+echo x >"$state.outage"
+run shutdown
+router_start log
+is "the watchdog's restart: still on, its mark stays" "Y on x" "$(got) $(cat "$state.outage" 2>/dev/null)"
+router_start log
+is "then a hang: off, the mark is gone" "N off " "$(got) $(cat "$state.outage" 2>/dev/null)"
+fresh on
+echo x >"$state.outage"
+echo off >"$state"
+run shutdown
+router_start log
+is "switched off by hand: the mark is gone" "N off " "$(got) $(cat "$state.outage" 2>/dev/null)"
+
+fresh on
 : >"$T/proc/mounts"
 rm "$T/var/run/mt41p-hwnat"
 run start_service
