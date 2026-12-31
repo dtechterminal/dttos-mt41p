@@ -24,3 +24,19 @@ lib/preinit/05_wait_lan
 lib/preinit/81_g2425g_ppe_latch
 # Interrupts and packet steering for the EN7528's four threads
 usr/libexec/platform/packet-steering.sh
+# App storage on Nokia's 110 MB "data" partition: this board has no such
+# partition (board-facts.md). The stock-volume helper is only used by apps
+# and logs.
+etc/init.d/g2425g-apps
+etc/rc.d/S01g2425g-apps
+usr/sbin/g2425g-apps
+lib/g2425g/stock-volume.sh
+lib/upgrade/g2425g-apps.sh
+# Saved logs on Nokia's 12 MB "log" partition: this board has no "log"
+# partition; its "lastlog" volume is inside the same UBI and must not be
+# touched (board-facts.md).
+etc/init.d/g2425g-logs
+etc/rc.d/S99g2425g-logs
+etc/rc.d/K89g2425g-logs
+etc/uci-defaults/97-g2425g-logs
+usr/sbin/g2425g-logs
