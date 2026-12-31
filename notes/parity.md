@@ -20,9 +20,10 @@ USB socket. It has no MT7916, no switch chip, no hardware NAT, no flash and no
 fibre. So it shows that programs, settings and pages work, and nothing about speed or
 hardware.
 
-**The image on the author's router** since 2026-12-29, 08:04, is exactly the release v2026.12.1.
+**The image on the author's router** was exactly the release v2026.12.1 on 2026-12-29 from 08:04
+on. Since 14:08 that day it is a build of the source of v2026.12.2, with another name in it.
 It writes the flash, stays over restarts and keeps its settings (`way-back.md`). What was seen
-with these files: [board-facts.md](board-facts.md#the-release-v2026121). The other "works" in
+with the files of v2026.12.1: [board-facts.md](board-facts.md#the-release-v2026121). The other "works" in
 this table were seen with earlier images of our own. The rows marked * were tried before
 2026-12-29 with an image that could not write, and wait to be tried with one that can, unless
 they say so.
@@ -57,7 +58,7 @@ they say so.
 | VPN: Tailscale, AmneziaWG | missing | in no DTTOS image. The pages say so | same as on the others |
 | USB disk, file sharing | on the PC only | ext4 and FAT mounted, Windows sharing reads and writes, a wrong password is refused, eject. Fault 3 below | a real stick, speed. The USB controller starts on the router |
 | Internet from a phone or a 4G stick | on the PC only | a USB network device becomes the second WAN | a real phone. Sticks that need QMI, MBIM or a mode switch do not work on any DTTOS router |
-| Firmware updates in the web UI * | on the PC only | finds the release, takes the right file (`openwrt-airoha-en7523-gxgroup_mt41p-squashfs-sysupgrade.bin`), checks both signatures, and the upgrade itself works on the router from the command line, with and without the settings; a cut-off file is refused (2026-12-29) | try it on the router with the next release. v2026.12.1 is the latest release since 2026-12-29 and not signed: by hand only, with a warning. The key in the image is the parent's |
+| Firmware updates in the web UI * | on the PC only | finds the release, takes the right file (`openwrt-airoha-en7523-gxgroup_mt41p-squashfs-sysupgrade.bin`), checks both signatures, and the upgrade itself works on the router from the command line, with and without the settings; a cut-off file is refused (2026-12-29) | try it on the router with the next release. The releases up to v2026.12.2 are not signed: by hand only, with a warning. The key in the image is the parent's |
 | Firmware card: which bank, back to stock * | on the PC only | spoke of "slot A" and "slot B", and "Return to stock" sent the user to an installer that this router does not have. Both are repaired in the release, fault 4 below, and looked at on the PC only | look at it on the router. The router's part sends `slot_names` and `installer: false` already |
 | Restart, also at a fixed time * | works | ten in a row, by command: OpenWrt comes back in about 42 seconds. A fixed time only as a line in LuCI's "Scheduled Tasks", as on the others | a fixed time was not tried |
 | Reset button * | on the PC only | 5 seconds: factory reset. In the first seconds of a start: failsafe. A short press restarts (read in the script) | press it on the router. With an image that keeps settings 5 seconds clears them (read) |

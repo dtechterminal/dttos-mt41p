@@ -17,10 +17,10 @@ that you need.
 
 | | State | |
 |---|---|---|
-| LAN, web UI | works | tried on one socket. The other three: not tried |
+| LAN, web UI | works | sockets 1 and 4. The other two: not tried |
 | NAT | works | 920 Mbit/s in software, 936 in hardware without load on the CPU (the default). One connection, one socket. With a VLAN tag, PPPoE and both, IPv4 and IPv6: 930 Mbit/s in hardware each way (2026-12-29); in v2026.12.1 UDP uploads into PPPoE stay with the CPU, 317 to 527. Switch hardware NAT off for an MTU that is set below 1500 by hand |
 | Heat | it runs warm | CPU 71 °C idle. WiFi chip 84 to 86 °C with both bands sending, 95 to 100 °C during fast downloads on 5 GHz (critical from 110 °C). The driver asks the WiFi chip to protect itself at 120 °C (read in its code, never seen). Nothing slows the CPU down or switches it off |
-| WiFi | works | one phone about 1 m away: 5 GHz 290 to 540 Mbit/s down, 450 to 720 up, 2.4 GHz 120 to 130 down, 70 to 130 up. No long run, no second device |
+| WiFi | works | one phone about 1 m away: 5 GHz 290 to 540 Mbit/s down, 450 to 720 up, 2.4 GHz 120 to 130 down, 70 to 130 up. Two days as an access point with seven devices, up to six at once, without a fault (2026-12-29 to 31) |
 | Keeping settings, upgrades | works | ten restarts, three crashes, upgrades with and without settings (2026-12-29). A start and an upgrade cut off by a hard reset ended in stock. With a power cut in their place: on a PC only, see the [end of step 6](notes/way-back.md#an-image-that-may-write-the-flash) |
 | Internet on a LAN socket | tried on a PC only | |
 | USB | starts | no device plugged in yet |
@@ -71,7 +71,7 @@ You need:
 Take the tools from the same release as the files:
 
 ```
-git clone -b v2026.12.1 https://github.com/dtechterminal/dttos-mt41p
+git clone -b v2026.12.2 https://github.com/dtechterminal/dttos-mt41p
 cd dttos-mt41p
 mkdir images
 ```
@@ -317,7 +317,7 @@ ssh root@192.168.201.1 'sysupgrade /tmp/up.bin'
 
 `sysupgrade -n` does not keep the settings.
 
-The web UI offers a newer release, too. v2026.12.1 is not signed: the web UI warns about that, and
+The web UI offers a newer release, too. The releases up to v2026.12.2 are not signed: the web UI warns about that, and
 never installs it by itself. *(`sysupgrade` on the command line: done, with and without the settings.
 From the web UI: on a PC only.)*
 

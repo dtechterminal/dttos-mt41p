@@ -157,6 +157,19 @@ its `SHA256SUMS`). After every step
 - **The power cable pulled** while OpenWrt was at rest, for at least half a minute: it came up again, on
   trial as after every start, and was found good. Not tried with the cable: an upgrade.
 
+### Two days in use
+
+Confirmed on the router, 2026-12-29 to 2026-12-31, read from its log and a measurement every ten
+minutes. The image is a build of the source of v2026.12.2 (named `dev-29afb076e8`), put there with
+`sysupgrade` from v2026.12.1, settings kept.
+
+- 49 hours without a restart, as a WiFi access point behind another router, cable in lan4. So NAT
+  had nothing to do.
+- Seven devices on WiFi, up to six at once, about 28 GB received from the cable.
+- WED on. No crash or reset of the WiFi chip in the log, `chip_lost` stayed at N. How much of the
+  traffic went through the hardware was not looked at.
+- CPU 68 to 72 °C.
+
 ## Starting
 
 Confirmed from the U-Boot environment (U-Boot 2022.04, built 2023-12-29):

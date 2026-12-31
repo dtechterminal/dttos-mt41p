@@ -18,6 +18,9 @@ has it off. Patches 0021 to 0030. 0029, 0030, and what
 was changed in 0023, 0024 and 0028 after the second trial, have only run on the PC, see "After
 the second trial".
 
+With it on, the router ran two days as an access point without a fault of the chip (2026-12-29 to 31,
+[board-facts.md](board-facts.md#two-days-in-use)). That is not the third trial: nothing crashed.
+
 - **Confirmed**: read in the code or the stock files, seen in a test on the PC, or
   measured on the router. It says which.
 - **Reported**: other people say so. Not tried here.
