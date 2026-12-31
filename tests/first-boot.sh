@@ -70,5 +70,22 @@ for x in 0 1; do is "the country goes to radio $x" IN wireless.radio$x.country; 
 inside "uci -q delete firewall.@defaults[0].flow_offloading_hw; uci commit; $defaults" >/dev/null 2>&1 || true
 is "hardware NAT stays off when chosen so" "" firewall.@defaults[0].flow_offloading_hw
 
+# The WLAN button, with the parent's script. The default networks are open: nobody has
+# given them a password, and this router has no factory record to take one from.
+press="ACTION=released SEEN=0 /etc/rc.button/rfkill; ACTION=add /etc/hotplug.d/ieee80211/20-g2425g-wifi"
+is "no mark for WiFi on by default" "" system.@system[0].g2425g_wifi
+inside "$press; $press" >/dev/null 2>&1 || true
+for x in 0 1; do
+	is "WLAN button on a new router: open network $x stays off" 1 wireless.default_radio$x.disabled
+	is "and is still OpenWrt's own" OpenWrt wireless.default_radio$x.ssid
+done
+inside "for x in 0 1; do uci set wireless.default_radio\$x.encryption=sae-mixed; uci set wireless.default_radio\$x.key=a-made-up-one; uci -q delete wireless.default_radio\$x.disabled; uci -q delete wireless.radio\$x.disabled; done; uci commit; ACTION=released /etc/rc.button/rfkill" >/dev/null 2>&1 || true
+for x in 0 1; do is "WLAN button, WiFi set up: radio $x goes off" 1 wireless.radio$x.disabled; done
+inside "ACTION=released /etc/rc.button/rfkill" >/dev/null 2>&1 || true
+for x in 0 1; do
+	is "pressed again: radio $x comes back" "" wireless.radio$x.disabled
+	is "with its password" "sae-mixed" wireless.default_radio$x.encryption
+done
+
 [ $fail = 0 ] && echo "All passed."
 exit $fail

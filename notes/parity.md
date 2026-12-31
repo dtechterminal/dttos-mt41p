@@ -62,8 +62,8 @@ they say so.
 | Firmware card: which bank, back to stock * | on the PC only | spoke of "slot A" and "slot B", and "Return to stock" sent the user to an installer that this router does not have. Both are repaired in the release, fault 4 below, and looked at on the PC only | look at it on the router. The router's part sends `slot_names` and `installer: false` already |
 | Restart, also at a fixed time * | works | ten in a row, by command: OpenWrt comes back in about 42 seconds. A fixed time only as a line in LuCI's "Scheduled Tasks", as on the others | a fixed time was not tried |
 | Reset button * | on the PC only | 5 seconds: factory reset. In the first seconds of a start: failsafe. A short press restarts (read in the script) | press it on the router. With an image that keeps settings 5 seconds clears them (read) |
-| WiFi button | on the PC only | switches both bands off and on | press it |
-| WPS button | on the PC only | does nothing, unless `wps_pushbutton` is set by hand; then pairing starts | no DTTOS web UI has WPS. The owner decides |
+| WiFi button | on the PC only | switches both bands off and on, since 2027-01-01 with the parent's script. On a new router the open default networks stay off (`tests/first-boot.sh`). The parent's WiFi on by default is for the Nokia: this router has no such factory record, and WiFi stays off until the setup page | press it |
+| WPS button | not tried | with the parent's script since 2027-01-01: a press lets a device join for two minutes without the password, on home networks with WPA2 or WPA2/WPA3, and leaves `wps_pushbutton` on in their settings (read) | the owner decides whether this router shall have it. Before, it did nothing unless that was set by hand |
 | Factory reset in the web UI * | on the PC only | on LuCI's page "Backup / Flash Firmware". Cortex has no button for it, as on the others | |
 | Backup and restore * | on the PC only | a backup comes back. Fault 6 below | |
 | CPU temperature | works | 71 °C, read from the kernel | the web UI shows it from the parent's patch 170 on: looked at on the PC only |
