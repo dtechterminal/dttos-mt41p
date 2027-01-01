@@ -71,7 +71,7 @@ You need:
 Take the tools from the same release as the files:
 
 ```
-git clone -b v2026.12.2 https://github.com/dtechterminal/dttos-mt41p
+git clone -b v2027.1.1 https://github.com/dtechterminal/dttos-mt41p
 cd dttos-mt41p
 mkdir images
 ```
@@ -317,7 +317,7 @@ ssh root@192.168.201.1 'sysupgrade /tmp/up.bin'
 
 `sysupgrade -n` does not keep the settings.
 
-The web UI offers a newer release, too. The releases up to v2026.12.2 are not signed: the web UI warns about that, and
+The web UI offers a newer release, too. The releases up to v2027.1.1 are not signed: the web UI warns about that, and
 never installs it by itself. *(`sysupgrade` on the command line: done, with and without the settings.
 From the web UI: on a PC only.)*
 
