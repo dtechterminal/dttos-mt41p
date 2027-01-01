@@ -69,6 +69,9 @@ SETTLE=${BOOT_GUARD_SETTLE:-60}
 STEP=${BOOT_GUARD_STEP:-10}
 CRASHES=3
 PROC=${BOOT_GUARD_PROC:-/proc}
+# a test says what restarts; one that does not restarts nothing
+REBOOT=${BOOT_GUARD_REBOOT:-reboot}
+[ "$PROC" = /proc ] || REBOOT=${BOOT_GUARD_REBOOT:-false}
 KMSG=${BOOT_GUARD_KMSG:-/dev/kmsg}
 KEEP=${BOOT_GUARD_KEEP:-/tmp/boot-guard.keep}
 # There while a start is on trial (also asked by the watchdog of the hardware NAT).
@@ -192,7 +195,7 @@ restart() {
 	*) echo "$1: restarting, nobody can tell into which firmware" ;;
 	esac | say
 	sync
-	reboot
+	$REBOOT
 	sleep 45
 	echo b >"$PROC/sysrq-trigger"
 }

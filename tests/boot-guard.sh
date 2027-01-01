@@ -4,6 +4,7 @@
 # unless somebody says "keep", also when it hangs itself or when its library
 # cannot be read. With a flash that can be written: tests/bank-model.sh.
 #   tests/boot-guard.sh [<shell>...]     default: busybox sh, else sh
+. "$(dirname "$0")/apart.sh"
 set -u
 FILES=$(dirname "$(realpath "$0")")/../device/files
 GUARD=$FILES/sbin/boot-guard
@@ -40,7 +41,7 @@ fake reboot <<<'echo reboot >> $T/calls'
 fake sync <<<'echo sync >> $T/calls'
 fake dmesg <<<'cat $T/dmesg 2>/dev/null'
 fake logread <<<'echo "x daemon.err a user line"; echo "x kern.info a kernel line"'
-export PATH=$T/bin:$PATH BOOT_GUARD_PROC=$T/proc BOOT_GUARD_KMSG=$T/kmsg BOOT_GUARD_KEEP=$T/keep BOOT_GUARD_MORE=$T/more BOOT_GUARD_PID=$T/pid BOOT_GUARD_LIB=$T/lib BOOT_GUARD_BROKEN=$T/broken BOOT_GUARD_UNCLEAN=$T/unclean
+export PATH=$T/bin:$PATH BOOT_GUARD_REBOOT=$T/bin/reboot BOOT_GUARD_PROC=$T/proc BOOT_GUARD_KMSG=$T/kmsg BOOT_GUARD_KEEP=$T/keep BOOT_GUARD_MORE=$T/more BOOT_GUARD_PID=$T/pid BOOT_GUARD_LIB=$T/lib BOOT_GUARD_BROKEN=$T/broken BOOT_GUARD_UNCLEAN=$T/unclean
 
 fresh() {
 	touch "$T/end"; wait		# the second timer of the case before
