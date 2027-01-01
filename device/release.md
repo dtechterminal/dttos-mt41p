@@ -66,8 +66,8 @@ The source of these files is in the archive `...-sources.tar` (what the build ha
 
 - [this repository](https://github.com/dtechterminal/dttos-mt41p) at the tag of this release,
 - [DTTOS-wrt-main](https://github.com/dtechterminal/DTTOS-wrt-main) at the commit in the file `parent.lock` of that tag (branch `main`),
-- [OpenWrt](https://github.com/openwrt/openwrt) at `dbc8ddaee20e71ac988ba8f9c9a98150ee192b55`,
-- the package feeds, as pinned in the parent's `configs/feeds.conf`: [packages](https://github.com/openwrt/packages) `239931a05db436c129b508d421ab9aa385953b01`, [luci](https://github.com/openwrt/luci) `9e20a76d20622946096bccacbe4557ddcc2adcd2`, [routing](https://github.com/openwrt/routing) `519acc39b13a55272937b13dee6c837c9dba1a8d`, [telephony](https://github.com/openwrt/telephony) `bbaeee9aa6d420e2767ceae73c2bdc0772a8d549`, [video](https://github.com/openwrt/video) `4089200dfcc0f7a0448a9b7e3900a250f0c020e2`, and the web UI [luci-cortex](https://github.com/dtechterminal/luci-cortex) `84b3f2857b6669062966e97ef3224ebb40b37ad7`.
+- [OpenWrt](https://github.com/openwrt/openwrt) at the commit `OPENWRT_BASE` in that parent commit's `ci/build.sh`,
+- the package feeds and the web UI, [luci-cortex](https://github.com/dtechterminal/luci-cortex), at the commits in its `configs/feeds.conf`.
 
 `./build.sh prepare build bundle` in this repository fetches all of it and builds the image.
 
