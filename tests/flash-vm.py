@@ -1391,8 +1391,8 @@ def story_slot(t):
     r = new_router(t, "slot", volume=False)
     start(r, SLOT + "slot status\nslot keepalive\n" + READY + "slot status\nslot keep '{\"dry_run\":false}'\nslot keepalive\nslot revert\n"
           "slot revert '{\"dry_run\":false}'\nsleep 30; echo JOB still here\n", None)
-    # with nobody on the LAN it stays a trial
-    is_(r, "a new image that is judged", r.wait("^JOB ", client=False), lambda s: '"state":"trial"' in s and '"armed":true' in s and '"next_slot":"A"' in s and '"image0_is_valid":1' in s)
+    # with nobody on the LAN the check goes on
+    is_(r, "a new image that is judged", r.wait("^JOB ", client=False), lambda s: '"state":"checking"' in s and '"armed":true' in s and '"next_slot":"A"' in s and '"image0_is_valid":1' in s)
     said = job(r)
     is_(r, "more time while it is judged", said.pop(1), lambda s: s.startswith('{"ok":true') and '"armed":true' in s and int(s.split('"remaining":')[1].split("}")[0]) > 190)
     is_(r, "then", said[1], lambda s: '"state":"committed"' in s and '"armed":false' in s and '"default_slot":"B"' in s)
@@ -1445,7 +1445,7 @@ def story_page(t):
     # say, and what the page says and is not so: slot.js is the parent's (notes/way-back.md)
     cases = [("good", good, None, {}, READY, "committed", None, []),
              ("judged", good, None, {}, DEAF + "boot-guard run >/dev/null 2>&1 &\nuntil boot-guard state | xargs | grep 'next=2 .*watch=1' >/dev/null; do sleep 1; done\n", "committed", None, []),
-             ("new", new, None, {}, DEAF + "sleep 5\n", "trial", None, []),
+             ("new", new, None, {}, DEAF + "sleep 5\n", "checking", None, []),
              ("held", good, None, {"more": missed}, READY, "trial", ODD, KEEP),
              ("held-new", new, None, {"more": missed}, "", "trial", ODD, KEEP),
              ("broken", good, lambda c: c.lose(3, 9), {}, READY, "unknown", "The stock firmware in bank 2 is not whole: ", []),

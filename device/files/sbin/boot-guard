@@ -451,7 +451,8 @@ stock() {
 # left. remaining: seconds until the router restarts then. stock: 1 when bank 2
 # begins like a stock image and was not found broken. settings: ram when what is
 # changed now is gone at the next start, lost when there are saved ones that this start
-# does not use.
+# does not use. asked: only there, and 1, when the flags name bank 2: somebody asked for
+# stock. After a start that did not work out they name bank 1, with no try left.
 state() {
 	local left=$(($(ends_at) - $(uptime_s)))
 
@@ -462,6 +463,7 @@ state() {
 	*) if mt41p_error; then echo "flash=error"; else echo "flash=ro"; fi ;;
 	esac
 	if mt41p_writable; then echo "flags=rw"; else echo "flags=ro"; fi
+	[ "$(mt41p_get active_image 2>/dev/null)" != 2 ] || echo "asked=1"
 	echo "next=$NEXT"
 	echo "ever=$([ "$EVER" ] && echo 1 || echo 0)"
 	if mt41p_writable || held; then

@@ -501,6 +501,10 @@ are not so, and only the parent can change them (2026-12-28):
 - **"Automatic return to stock"** for a restart that leads to OpenWrt again (`boot_try` -1 and
   an image that cannot change it). It would have to look at `next_slot`.
 
+Since 2027-01-01 a new image that is still judged is "checking": the page says so and has no
+buttons. Only one that was not found good is asked about ("Use it anyway", "Go back"). Not tried
+on the router or the virtual one yet; `tests/slot-state.sh` covers the plugin's side.
+
 And it does not show `note`. In it are the words of `boot-guard status`, whenever something is
 not as usual: nothing is saved any more, the saved settings are not in use, a start was not
 clean, bank 2 is not whole. Until the page shows them, `boot-guard status` over SSH is the

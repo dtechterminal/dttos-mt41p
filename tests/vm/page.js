@@ -32,8 +32,10 @@ const s = JSON.parse(read(ARGV[1]));
 
 s._at = Date.now();
 for (const part of page.card(s, null).kids)
-	for (const line of part.kids)
+	for (const line of (part && part.kids) || [])
 		if (text(line))
 			print(text(line));
 if (page.isTrial(s))
 	print(`Dashboard: ${page.countdown(s)}`);
+else if (page.isChecking && page.isChecking(s))
+	print(`Dashboard: ${page.checkingText(s)}`);

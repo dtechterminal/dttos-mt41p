@@ -4,7 +4,7 @@
 // G-2425G's plugin (configs/files/usr/share/rpcd/ucode/g2425g-slot.uc in the
 // parent, not in this image).
 //
-//   status                -> { available, state, record, deadman, max_fail,
+//   status                -> { available, state, check_failed, record, deadman, max_fail,
 //                              next_slot, default_slot, crashes, can_keep, note }
 //   keep      { dry_run } -> { ok, dry_run, output, save_dir, status }
 //   revert    { dry_run } -> { ok, dry_run, output, rebooting }
@@ -16,13 +16,21 @@
 //   committed  the next start is OpenWrt again. Also while a start of an image
 //              that has worked before is judged, for about a minute, though the
 //              next start is stock until that is over. Not in a start that is held
-//   trial      the next start is stock: a new image that is still judged, one
+//   checking   a new image that is still judged: the next start is stock until
+//              that is over. boot-guard keeps it by itself, so there is nothing
+//              to press
+//   trial      the next start is stock: an image that was not found good, one
 //              that keeps crashing, or one that cannot write the boot flags
 //   unknown    nobody can tell what starts next, or U-Boot would stop, or it is
 //              OpenWrt again and again without a way back. Also when bank 2 is not
 //              whole, and when UBI has found an error and nothing is saved any more:
 //              for "committed" and "trial" the UI says that stock comes back, and
 //              that all is well
+//
+// "check_failed" says that a trial is one that was judged and not kept, or whose
+// judging was ended: nobody keeps it any more, so a person has to choose. Not when
+// somebody asked for stock, and not for an image that cannot write the boot flags,
+// which nobody judges.
 //
 // Without the program for them, after an error of UBI and in a start that was not
 // clean ("held", /sbin/boot-guard) the boot flags stay as they are, wherever they
@@ -62,7 +70,7 @@ function run(cmd) {
 }
 
 /* "boot-guard state" -> { flash, flags, next, ever, known, crashes, watch,
-   remaining, limit, stock, settings }, or null without boot-guard */
+   remaining, limit, stock, settings, asked }, or null without boot-guard */
 function guard() {
 	const r = access(GUARD, 'x') ? run(`${GUARD} state`) : null;
 	const s = {};
@@ -87,10 +95,13 @@ function status() {
 		return { available: false };
 
 	const whole = g.stock == 1, judged = g.watch == 1;
+	/* at 0 s the watch is over and restarts the router */
+	const checked = judged && g.remaining > 0 && g.flags == 'rw';
 	/* the second timer alone does not look at bank 2 */
 	const ends = g.watch == 2 || (judged && whole);
 	const st = !whole || g.flash == 'error' || !g.next || (g.next == 1 && g.ever == 1) ? 'unknown' :
-		g.next == 1 || (g.known == 1 && judged && g.flags == 'rw') ? 'committed' : 'trial';
+		g.next == 1 || (g.known == 1 && judged && g.flags == 'rw') ? 'committed' :
+		checked && g.known != 1 ? 'checking' : 'trial';
 	/* a bank 2 that is not whole is no firmware to start */
 	const next = { '1': 'B', '2': whole ? 'A' : null }[g.next] ?? null;
 	const dflt = st == 'committed' ? 'B' : next;
@@ -103,6 +114,7 @@ function status() {
 		slot_names: { A: 'bank 2', B: 'bank 1' },
 		installer: false,
 		state: st,
+		check_failed: st == 'trial' && g.flags == 'rw' && g.asked != 1,
 		record: {
 			/* the UI has no word for "nobody can tell". It must not say stock */
 			commit: dflt == 'A' ? 0 : 1,
