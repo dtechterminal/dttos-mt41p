@@ -2,6 +2,7 @@
 # The two switches of the WED on the PC, with made-up files: are both on in the
 # image, do they come back off after a hang, and is WiFi left alone?
 #   tests/wed.sh [<shell>...]    default: sh
+. "$(dirname "$0")/apart.sh"
 set -u
 cd "$(dirname "$0")/.."
 SHELL_CMD=("${@:-sh}")
