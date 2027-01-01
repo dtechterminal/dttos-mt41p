@@ -317,8 +317,8 @@ ssh root@192.168.201.1 'sysupgrade /tmp/up.bin'
 
 `sysupgrade -n` does not keep the settings.
 
-The web UI offers a newer release, too. The releases up to v2027.1.1 are not signed: the web UI warns about that, and
-never installs it by itself. *(`sysupgrade` on the command line: done, with and without the settings.
+The web UI offers a newer release, too. Releases from v2027.1.1 on are signed, the older ones are
+not: the web UI warns about those, and never installs them by itself. *(`sysupgrade` on the command line: done, with and without the settings.
 From the web UI: on a PC only.)*
 
 ### 11. Back to the stock firmware

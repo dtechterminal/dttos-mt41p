@@ -51,11 +51,12 @@ The whole list: [features and their state](https://github.com/dtechterminal/dtto
 | `install.sh` | names the release for the updater. It installs nothing |
 | `LICENSE.mediatek-firmware` | the licence of the WiFi chip's firmware in the image |
 | `SHA256SUMS` | check sums of the files above. Compare them before you begin |
+| `SHA256SUMS.sig` | the signature of `SHA256SUMS` (Ed25519 and ML-DSA-65). The updater on the router checks it |
 | `...-sources.tar` | the source archives that the build has downloaded. Not needed for the install |
 
 **First install:** the [steps in the README](https://github.com/dtechterminal/dttos-mt41p/blob/v2027.1.1/README.md#install), all of them, in that order.
 
-**Upgrade:** save a backup of the settings on your PC, take the cable of the box with the Internet out, keep a computer on the LAN, then use `sysupgrade` with the `sysupgrade.bin` file ([step 10](https://github.com/dtechterminal/dttos-mt41p/blob/v2027.1.1/README.md#10-upgrade)). The web UI offers a newer release, too, but that way was tried on a PC only. This release is not signed: the web UI warns about that, and never installs it by itself. Do not pull the plug meanwhile. If the power does go, stock should come up: on the router it did after a hard reset in the middle of the upgrade, on a PC after a power cut at each of many moments. Then install again from stock: until that is done, stock's program for the fibre does not start.
+**Upgrade:** save a backup of the settings on your PC, take the cable of the box with the Internet out, keep a computer on the LAN, then use `sysupgrade` with the `sysupgrade.bin` file ([step 10](https://github.com/dtechterminal/dttos-mt41p/blob/v2027.1.1/README.md#10-upgrade)). The web UI offers a newer release, too, but that way was tried on a PC only. This release is signed: the router checks the signature, in the file `SHA256SUMS.sig`. It installs a release by itself only when you have switched that on, it is off at first. Do not pull the plug meanwhile. If the power does go, stock should come up: on the router it did after a hard reset in the middle of the upgrade, on a PC after a power cut at each of many moments. Then install again from stock: until that is done, stock's program for the fibre does not start.
 
 ### Source, licences and names
 
