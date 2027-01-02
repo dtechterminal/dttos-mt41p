@@ -4,10 +4,11 @@ CONFIG_TARGET_airoha_en7523_DEVICE_gxgroup_mt41p=y
 # An image that runs from RAM unpacks to more than U-Boot takes.
 # CONFIG_TARGET_ROOTFS_INITRAMFS is not set
 # CONFIG_PACKAGE_wpad-basic-mbedtls is not set
-# The LAN address: the one stock has, not 192.168.1.1, which most other routers
-# use. In failsafe mode, and through 98_mt41p-lan in normal use.
-CONFIG_TARGET_PREINIT_IP="192.168.201.1"
-CONFIG_TARGET_PREINIT_BROADCAST="192.168.201.255"
+# The LAN address: the one of all DTTOS routers (stock is at 192.168.201.1). In
+# failsafe mode, and through 98_mt41p-lan in normal use. A router that is updated
+# keeps the address it has. Its one home: ci/ssot.d/lan-address.sh looks at the rest.
+CONFIG_TARGET_PREINIT_IP="192.168.1.254"
+CONFIG_TARGET_PREINIT_BROADCAST="192.168.1.255"
 # Raw access to the registers would reach the pin that holds the laser off.
 # CONFIG_KERNEL_DEVMEM is not set
 # CONFIG_BUSYBOX_CONFIG_DEVMEM is not set
