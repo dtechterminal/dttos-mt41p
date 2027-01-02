@@ -11,6 +11,8 @@ GUARD=$FILES/sbin/boot-guard
 if [ $# -gt 0 ]; then SH=("$@"); elif command -v busybox >/dev/null; then SH=(busybox sh); else SH=(sh); fi
 T=$(mktemp -d) || exit 2
 trap 'touch "$T/end"; wait; rm -rf "$T"' EXIT
+# stopped halfway: the boot-guard it started ends before its stand-ins go
+trap 'exit 143' HUP INT TERM
 FAILED=0
 LIB=$T/lib/mt41p-bank.sh
 mkdir -p "$T/bin" "$T/lib" "$T/proc/sys/kernel" "$T/proc/net" "$T/proc/self"
