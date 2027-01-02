@@ -360,9 +360,10 @@ is "PC: who built the kernel, and where" \
 	"$(sed -n 's/^CONFIG_KERNEL_BUILD_\(USER\|DOMAIN\)="\(.*\)"$/\2/p' "$HERE/diffconfig" | paste -sd@)" \
 	"$(grep -aoE '\([^()@ ]+@[^()@ ]+\) \([a-z0-9_-]+-gcc ' "$T/Image" | sed 's/^(\(.*\)) .*/\1/' | sort -u | xargs)"
 
-# The web UI's pictures show Nokia's letters, its site icon and its router. Here our own
-# letters and icon and a picture of this router lie under the same names (device/pictures).
-for f in cortex/router.webp cortex/brand-logo.svg cortex/logo.svg cortex/favicon.ico resources/cortex/router-sm.webp; do
+# The web UI's pictures show Nokia's letters, its site icon and its router. Here GX
+# Group's logo and a picture of this router lie under the same names (device/pictures), and
+# maker.json tells the web UI whose they are.
+for f in cortex/maker.json cortex/router.webp cortex/brand-logo.svg cortex/logo.svg cortex/favicon.ico resources/cortex/router-sm.webp; do
 	f=www/luci-static/$f
 	cmp -s "$HERE/files/$f" "$T/root/$f" && ok "pictures: ${f##*/} is ours" || bad "pictures: $f is not ours"
 done
