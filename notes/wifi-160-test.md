@@ -75,7 +75,9 @@ goes on saying that the radio has not passed its test.
 
 On the PC, in a new folder: `tools/wifi-160-test.sh`; `regulatory.db` out of the release that the parent
 pins (`configs/regdb.pin`); from luci-cortex `packages/cortex-chanai/files/cortex-chanai.uc`, and
-`files/lib/cortex/` as `ucode/cortex/`. Then the folder goes to `/tmp/w160`, and
+`files/lib/cortex/` as `ucode/cortex/`, and beside them `common.uc` and `news.uc` of `cortex-common` and
+`speedtest.uc` of `cortex-speedtest`: an older firmware has older ones, or none. Then the folder goes to
+`/tmp/w160`. `start` looks first whether all of it loads, and changes nothing when it does not. Then
 
 ```
 sh /tmp/w160/wifi-160-test.sh start

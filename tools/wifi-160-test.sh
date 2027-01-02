@@ -3,7 +3,7 @@
 # Runs on the router, and everything it changes is in RAM: a restart, or the plug, gives
 # back the router as it was. It needs in the same folder
 #   regulatory.db        the country rules (wireless-regdb, pinned in the parent)
-#   cortex-chanai.uc     Channel AI of luci-cortex, and ucode/cortex/... its modules
+#   cortex-chanai.uc     Channel AI of luci-cortex, and ucode/cortex/... its modules and theirs
 #
 #   wifi-160-test.sh start       rules and Channel AI from RAM, and the watch
 #   wifi-160-test.sh width 160   or 80: 5 GHz restarts on channel 36
