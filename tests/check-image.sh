@@ -336,9 +336,12 @@ mv event root/etc/hotplug.d/pci/50-mt41p-wed
 mv root/sbin/boot-guard guard; files "no return timer" "return timer: missing" x; mv guard root/sbin/boot-guard
 # boot-guard needs it in an image that only reads the flash, too
 LIB=root/lib/upgrade/mt41p-bank.sh
-mv $LIB kept; files "no mt41p-bank.sh" "mt41p-bank.sh is missing" x
+# not "kept": files() removes that one
+mv $LIB lib.sh; files "no mt41p-bank.sh" "mt41p-bank.sh is missing" x
 echo 'mt41p_next() {' > $LIB; files "a broken mt41p-bank.sh" "mt41p-bank.sh is missing or broken" x
-sed '/^mt41p_next() {/,$d' kept > $LIB; files "a cut off mt41p-bank.sh" "mt41p_next is not in" x; mv kept $LIB
+sed '/^mt41p_next() {/,$d' lib.sh > $LIB
+[ -s $LIB ] || { echo "FAIL  the cut off mt41p-bank.sh is empty"; exit 1; }
+files "a cut off mt41p-bank.sh" "mt41p_next is not in" x; mv lib.sh $LIB
 USED=$(od -An -tu8 -j40 -N8 "$ROOTFS" | tr -d ' '); head -c "$USED" "$ROOTFS" > short.sq; truncate -s %64K short.sq
 refuse "no room behind the squashfs" "no spare room" new.itb short.sq
 
