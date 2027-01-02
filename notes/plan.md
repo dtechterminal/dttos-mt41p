@@ -91,8 +91,7 @@ longer than it lasts, and the pages say "Not known":
 
 Internet without a VLAN and without PPPoE needs none of it: the socket's counter is right.
 
-Needs patch 0097 of the parent, so `parent.lock` has to move to a commit that has it in
-the same pull request. Test on the PC: `tests/true-counters.sh <parent>`.
+Needs patch 0097 of the parent, which the commit in `parent.lock` has. Test on the PC: `tests/true-counters.sh <parent>`.
 
 To prove on the router, with the owner's yes: the steps in the parent's
 `notes/true-counters.md`, but with the two VLANs on two sockets that are in no bridge.
