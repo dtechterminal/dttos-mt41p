@@ -51,6 +51,7 @@ they say so.
 | Lamp | works | red without Internet, read from the kernel | white with Internet: on the PC only. The level of the amber LED is a guess |
 | Phone calls | missing | the phone pages are left out of the web UI | `phone.md`: drivers and a test script are written, in no image, and nothing ran on the router |
 | Guest WiFi, more networks | on the PC only | network with VLAN 10 and its own WiFi, made in the web UI: it gets Internet and does not reach the router's pages | the switch chip with VLANs: a port in the guest network, a tagged port |
+| Connections (Insights, Flows) | not tried | in the image since v2027.1.6. What the firewall blocks is recorded from the start, in memory only | everything. The longer history needs a USB drive, and no USB device was plugged in yet |
 | Usage per device | wrong here | hardware NAT does not count, so the figures are too low. The web UI says so in Internet, Flow Offloading | how to count in another way is open |
 | Smart Queues (SQM) | on the PC only | cake starts. Hardware NAT goes off with it and comes back; that it goes off was also seen on the router. The page gave a wrong reason for that, fault 5 below | the speed on the router: the CPU does all the work then |
 | Ad blocking, encrypted DNS | on the PC only | a list with 20,002 names is loaded and its names are blocked. The programs for encrypted DNS run | real lists from the Internet, time and memory for a large one |
