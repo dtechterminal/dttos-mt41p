@@ -14,6 +14,9 @@ SLOW = float(os.environ.get("SLOW", 1))
 
 HERE = pathlib.Path(__file__).resolve().parent
 TOP = HERE.parent.parent
+# the address of the image, and its network
+LAN = re.search(r'^CONFIG_TARGET_PREINIT_IP="(.*)"$', (TOP / "device/diffconfig").read_text(), re.M)[1]
+NET = LAN.rpartition(".")[0]
 MEM, FLASH, LOG = 1088 << 20, 512 << 20, 0x1FF80000  # places in the memory file
 BLOCK, PAGE, LEB = 0x20000, 2048, 126976
 NOT = bytes(255 - i for i in range(256))
@@ -351,8 +354,8 @@ class Router:
         for i, file in reversed(list(enumerate([self.t.root["old"], jobfile, disk or self.t.upgrade]))):
             disks += ["-drive", f"file={file},format=raw,if=none,id=d{i},readonly=on", "-device", f"virtio-blk-device,drive=d{i}"]
         net = ["-netdev", "user,id=n0,restrict=on", "-device", "virtio-net-device,netdev=n0,mac=02:00:00:00:00:03",
-               "-netdev", "user,id=n1,net=192.168.201.0/24,host=192.168.201.2,dns=192.168.201.3,restrict=on,"
-               f"hostfwd=tcp:127.0.0.1:{self.web}-192.168.201.1:80,hostfwd=tcp:127.0.0.1:{self.ssh}-192.168.201.1:22",
+               "-netdev", f"user,id=n1,net={NET}.0/24,host={NET}.2,dns={NET}.3,restrict=on,"
+               f"hostfwd=tcp:127.0.0.1:{self.web}-{LAN}:80,hostfwd=tcp:127.0.0.1:{self.ssh}-{LAN}:22",
                "-device", "virtio-net-device,netdev=n1,mac=02:00:00:00:00:02"]
         kernel, dtb = (self.t.plain, self.t.dtb_uboot) if uboot else (self.t.zimage, tree or self.t.dtb)
         cmd = [*self.t.machine(self.memory), "-kernel", str(kernel), "-dtb", str(dtb), *disks, *net, "-append",

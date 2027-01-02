@@ -93,13 +93,14 @@ All later commands run in this folder, in one shell.
 ### 2. A login for the tools
 
 They call `backups/router/r '<command>'`. Git leaves `backups/` alone. Put in the address of your
-stock firmware. As shipped that is 192.168.201.1, the same as DTTOS has:
+stock firmware. As shipped that is 192.168.201.1. DTTOS has another one, see step 9:
 
 ```
 mkdir -p backups/router && chmod 700 backups
 cat >backups/router/r <<'EOF'
 #!/bin/sh
-exec ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR root@192.168.201.1 "$1"
+STOCK=192.168.201.1
+exec ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR "root@$STOCK" "$1"
 EOF
 chmod +x backups/router/r
 timeout 10 backups/router/r 'cat /proc/uptime' </dev/null
@@ -257,11 +258,14 @@ WRITABLE=flags KERNEL_CONFIG=images/kernel.config \
 **Leave the PC connected and the plug in.** The router has ten minutes to show that it can be
 reached. It needs an answer from a device on the LAN, else stock comes back.
 
-DTTOS is at 192.168.201.1. Your PC may get another address from it. After about two minutes:
+DTTOS is at 192.168.1.254, not at the address of stock. Your PC gets a new address from it, in the
+same network. **If you gave the PC a fixed address (192.168.201.x), change that to "automatic" or to
+192.168.1.x now**: with the old one nobody answers the router, and stock comes back after the ten
+minutes. After about two minutes:
 
 ```
-ssh-keygen -R 192.168.201.1
-ssh root@192.168.201.1 boot-guard status
+ssh-keygen -R 192.168.1.254
+ssh root@192.168.1.254 boot-guard status
 ```
 
 There is no password yet. SSH asks about a new host key: that is right here, it is another system.
@@ -269,7 +273,7 @@ Repeat the last line until it says `OpenWrt works and stays. If a start fails, s
 On the author's router that took 103 seconds. Do not use `boot-guard keep` before that: it ends
 the check.
 
-Then open http://192.168.201.1. The browser goes on to https and warns, because the router has made
+Then open http://192.168.1.254. The browser goes on to https and warns, because the router has made
 its certificate itself: over the direct cable that is expected, go on. Set a password, and switch
 WiFi on in the setup page.
 
@@ -278,6 +282,9 @@ WiFi on in the setup page.
   [the order](notes/parity.md#the-cable-of-the-providers-box). **Take that cable out before every
   restart, and when nobody is near**: in stock the socket belongs to the LAN, and stock would give
   out addresses in the other box's network. *(Tried on a PC only.)*
+  The other box may use 192.168.1.x itself: the LAN comes first then, and both work. Only when that box
+  has the very address 192.168.1.254 there is no Internet: give the router's LAN another network, such
+  as 192.168.2.254, in Settings, Networks. *(Tried on a PC only.)*
 - **An MTU below 1500 that you set by hand** (not PPPoE, that is fine): switch hardware NAT off, in the setup page under
   "Performance", or later in Settings, Internet, Advanced, Flow Offloading: "Software", "Save", then
   "Save & Apply". The setup page says that this takes effect at the next restart. So restart once
@@ -309,13 +316,17 @@ OpenWrt again with step 8. If the script stops because the start before "did NOT
 plug, wait half a minute, plug it in again, and run the script once more.
 
 ```
-ssh root@192.168.201.1 'sysupgrade -b /tmp/settings.tgz'
-scp -O root@192.168.201.1:/tmp/settings.tgz backups/
-scp -O images/openwrt-airoha-en7523-gxgroup_mt41p-squashfs-sysupgrade.bin root@192.168.201.1:/tmp/up.bin
-ssh root@192.168.201.1 'sysupgrade /tmp/up.bin'
+ssh root@192.168.1.254 'sysupgrade -b /tmp/settings.tgz'
+scp -O root@192.168.1.254:/tmp/settings.tgz backups/
+scp -O images/openwrt-airoha-en7523-gxgroup_mt41p-squashfs-sysupgrade.bin root@192.168.1.254:/tmp/up.bin
+ssh root@192.168.1.254 'sysupgrade /tmp/up.bin'
 ```
 
-`sysupgrade -n` does not keep the settings.
+`sysupgrade -n` does not keep the settings. The router is at 192.168.1.254 then.
+
+**The address stays when the settings are kept.** Up to v2027.1.2 a new router was at 192.168.201.1. If yours
+still is, or if you gave it an address of your own, put that one into the four lines above. Only a first
+install and a factory reset give 192.168.1.254. Failsafe mode always answers there.
 
 The web UI offers a newer release, too. Releases from v2027.1.1 on are signed, the older ones are
 not: the web UI warns about those, and never installs them by itself. *(`sysupgrade` on the command line: done, with and without the settings.
@@ -326,10 +337,11 @@ From the web UI: on a PC only.)*
 First take the cable of the other box out of its LAN socket: in stock that socket is part of the LAN.
 
 ```
-ssh root@192.168.201.1 boot-guard stock
+ssh root@192.168.1.254 boot-guard stock
 ```
 
-It reads all of bank 2 first and refuses when that is damaged. Stock comes up without WiFi. To bring
+It reads all of bank 2 first and refuses when that is damaged. Stock is at 192.168.201.1 again, so the PC
+gets another address, too. Stock comes up without WiFi. To bring
 WiFi back, pull the plug for half a minute, wait until stock runs, then:
 
 ```

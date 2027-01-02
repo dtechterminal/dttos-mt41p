@@ -9,7 +9,7 @@
 > - **There is no way back over a serial cable.** The boot loader takes no key. If both firmware banks or the boot loader are damaged, we know of no way to save the router.
 > - **Your stock firmware has to run from bank 2.** DTTOS overwrites bank 1. If yours runs from bank 1 the tools stop, and nobody has tried a way around that.
 > - **There is no one-line installer.** `install.sh` installs nothing. Never give any of these files to the upgrade page of the stock firmware.
-> - **WiFi is off at the first start. Keep a computer connected to a LAN socket**: when no device on the LAN answers within 10 minutes, the router goes back to the stock firmware. The address is http://192.168.201.1. There is no password until the setup page sets one, so connect nothing else before that.
+> - **WiFi is off at the first start. Keep a computer connected to a LAN socket**: when no device on the LAN answers within 10 minutes, the router goes back to the stock firmware. The address is http://192.168.1.254 (a router that is updated keeps the address it has). There is no password until the setup page sets one, so connect nothing else before that.
 
 ### Going back to the stock firmware
 

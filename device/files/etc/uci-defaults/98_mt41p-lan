@@ -1,9 +1,17 @@
 #!/bin/sh
-# First boot: the LAN address, the same as in failsafe mode
-# (CONFIG_TARGET_PREINIT_IP in device/diffconfig, its one home). After
+# First boot, also after a factory reset: the LAN address, the same as in
+# failsafe mode (CONFIG_TARGET_PREINIT_IP in device/diffconfig, its one home).
+# An updated router keeps its address. hotplug.d/iface/24-g2425g-lan-first keeps
+# the LAN within reach when the Internet side has the same network. After
 # 82_luci-cortex-setup: that one takes a router with another address for one
 # that is already set up, and the setup page would not open by itself.
 [ "$(uci -q get system.@system[0].g2425g_defaults)" = 1 ] && exit 0
+# Settings without that mark, from a backup or an older image: only the address
+# that OpenWrt gives a new router is replaced, never one that somebody chose.
+case $(uci -q get network.lan.ipaddr) in
+'' | 192.168.1.1 | 192.168.1.1/24) ;;
+*) exit 0 ;;
+esac
 
 . /lib/preinit/00_preinit.conf
 [ -n "$pi_ip" ] || exit 0

@@ -357,14 +357,14 @@ guard() {
 good() {
 	rm -f /tmp/at; : >/tmp/sshoff
 	printf 'dropbear\nuhttpd\n' >/tmp/running
-	echo '3: br-lan inet 192.168.201.1/24' >/tmp/addr
-	echo '192.168.201.10 lladdr 02:00:00:00:00:01 REACHABLE' >/tmp/neigh
+	echo '3: br-lan inet 192.0.2.1/24' >/tmp/addr
+	echo '192.0.2.10 lladdr 02:00:00:00:00:01 REACHABLE' >/tmp/neigh
 }
 story_health() {
 	good; guard new "new image, a PC on the LAN: stays" "1/1/1 0"
 	good; : >/tmp/neigh; guard new "new image, nobody answers: stock" "1/1/0 1"
 	good; echo '10.0.0.1 lladdr 02:00:00:00:00:02 REACHABLE' >/tmp/neigh; guard new "new image, only the WAN's gateway answers: stays" "1/1/1 0"
-	good; echo '192.168.201.10 lladdr 02:00:00:00:00:01 STALE' >/tmp/neigh; guard new "new image, the PC no longer answers: stock" "1/1/0 1"
+	good; echo '192.0.2.10 lladdr 02:00:00:00:00:01 STALE' >/tmp/neigh; guard new "new image, the PC no longer answers: stock" "1/1/0 1"
 	good; : >/tmp/addr; guard new "new image, no LAN address: stock" "1/1/0 1"
 	good; echo dropbear >/tmp/running; guard new "new image, no web server: stock" "1/1/0 1"
 	good; echo uhttpd >/tmp/running; guard new "new image, no SSH: stock" "1/1/0 1"
@@ -375,7 +375,7 @@ story_health() {
 	good; echo uhttpd >/tmp/running; guard known "later start, no SSH: stays" "1/1/1 0"
 	good; : >/tmp/running; guard known "later start, no way in: stock" "1/1/0 1"
 	good; : >/tmp/addr; guard known "later start, no address: stock" "1/1/0 1"
-	good; : >/tmp/neigh; echo '[ "$1" -lt 400 ] || echo "192.168.201.10 lladdr 02:00:00:00:00:01 REACHABLE" >/tmp/neigh' >/tmp/at
+	good; : >/tmp/neigh; echo '[ "$1" -lt 400 ] || echo "192.0.2.10 lladdr 02:00:00:00:00:01 REACHABLE" >/tmp/neigh' >/tmp/at
 	guard new "a PC plugged in after six minutes: stays" "1/1/1 0"
 	good; echo 'if [ $(($1 % 60)) -lt 30 ]; then printf "dropbear\nuhttpd\n"; fi >/tmp/running' >/tmp/at
 	guard known "services that keep dying: stock" "1/1/0 1"
