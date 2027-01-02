@@ -1,6 +1,6 @@
 #!/bin/sh
 # Draws the web UI's pictures that are not SVG again, into device/files: the icon from
-# logo.svg, the two pictures of the router from router.png (GX's product picture, from the owner). The web UI's own ones, which
+# logo.svg (GX Group's logo: notes/board-facts.md, "Pictures"), the two pictures of the router from router.png (GX's product picture, from the owner). The web UI's own ones, which
 # show Nokia's logo and router, lie under the same names (device/check-image.sh).
 # Needs rsvg-convert and ImageMagick.
 set -eu

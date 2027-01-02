@@ -298,6 +298,21 @@ Why the level for amber is a guess: the pin was high while the lamp was plain re
 it high in every settled state, and U-Boot drives it low with the other three
 off. Watching one normal power-on would settle it.
 
+## Pictures
+
+What the web UI shows of this router, in `device/files/www/luci-static/`. `maker.json`
+says whose logo and which model they are; the rule is in DTTOS-wrt-main
+(`configs/feed-patches/cortex/210-makers-look.patch`).
+
+- The logo is GX Group's, from their own page: `https://www.gxgroup.eu/static/media/logo.7d25953d.svg`,
+  an SVG of one orange disc (`#fd6a02`) and four white shapes, without anything else in it.
+  `logo.svg` (the sign in the corner, `favicon.ico`) has the disc and the letters.
+  `brand-logo.svg` (the top bar, the sign-in page) has the letters alone: the top bar is 17 px
+  high, and in the disc they would be 6.
+- The router is GX Group's product picture, from the owner.
+
+Both belong to GX Group. They show which router is meant.
+
 ## The laser
 
 From the stock kernel modules (`tcledctrl_stub.ko`, `phy.ko`), 2026-12-26. No

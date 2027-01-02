@@ -273,6 +273,7 @@ sed -i -E 's,/(home|Users)/[^/]+/,/src/,g' root/lib/apk/db/installed
 places "a folder of GitHub's in a release" "ok    PC: files" /home/runner/work --release
 places "a folder of the PC in an image of one's own: only a note" "NOTE  PC: files" /home/someone
 WEB=www/luci-static
+files "another cortex/maker.json" "pictures: $WEB/cortex/maker.json is not ours" $WEB/cortex/maker.json '{ "maker": "Nokia", "photo": "G-2425G" }'
 for f in cortex/router.webp cortex/brand-logo.svg cortex/logo.svg cortex/favicon.ico resources/cortex/router-sm.webp; do
 	files "another $f" "pictures: $WEB/$f is not ours" $WEB/$f
 	theirs=$(find "$OPENWRT_DIR/feeds/cortex/packages" -path "*/luci-static/$f")
