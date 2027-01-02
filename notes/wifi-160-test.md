@@ -30,12 +30,25 @@ within 150 seconds, everything goes back at once. Tried on a PC: `tests/wifi-160
 
 ## What the owner does
 
-1. Say when: nobody in a call, no large download, no changes on the router's pages meanwhile.
-2. A phone or laptop with 160 MHz and WiFi 6 on 5 GHz, in one place, 2 to 3 m away, in
-   sight, charging. It stays there untouched for the whole test.
-3. Start a transfer on it when asked: 6 rounds, each 1 minute down and 1 minute up, against a
-   computer on a LAN port (`iperf3`, or `curl` as on 2026-12-27).
-4. Afterwards, look whether the devices at home are back on WiFi.
+Before:
+
+1. Choose an hour without calls or large downloads. Nobody changes the router's pages meanwhile.
+2. Take the WiFi 6 phone that can do 160 MHz. Put it 2 to 3 m from the router, in sight, on its charger.
+3. Set its screen to stay on as long as it can, and switch mobile data off.
+4. Join the 5 GHz WiFi of this router. Close other apps.
+
+In the test:
+
+5. Open the address that the person who runs the test gives. The page says "Ready". Leave it open. Nothing is installed.
+6. The transfers start by themselves: six times a minute down and a minute up, then five minutes down.
+7. Between them WiFi goes away for up to about a minute. The page says "No connection" and goes on by itself.
+8. If it stays so for more than 2 minutes: is the phone on another WiFi, or on 2.4 GHz? Join 5 GHz again.
+9. In the 160 MHz rounds look at the WiFi details of the phone: "link speed" above 1201 Mbit/s means 160 MHz. At
+   80 MHz it is 1201 at most. Less than that does not say 80 MHz: the router's own list says which it is.
+
+After: mobile data on again, and look whether the devices at home are back on WiFi.
+
+The other end is a PC on the cable with `tools/wifi-160-page.py`. Its test: `tests/wifi-160-page.sh`.
 
 ## What runs
 
@@ -49,7 +62,9 @@ within 150 seconds, everything goes back at once. Tried on a PC: `tests/wifi-160
 | 50 to 55 | The kernel log: new messages of mt7915e or WED. `stop` |
 | 55 to 60 | Look that everything is as before: channel, width, rules, devices |
 
-The LAN is used from a computer on the cable, so the test never loses its own way to the router.
+The PC reaches the router over the cable, so the test never loses its own way to it. When another router
+is between the two, look first how fast that path is: it must not be the limit. No other test may
+use 5 GHz nearby at the same time, least of all on channels 36 to 64.
 
 ## Stop at once
 
