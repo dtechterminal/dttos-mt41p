@@ -1,0 +1,28 @@
+name: release
+
+# Build this router's firmware and publish it as a PRE-RELEASE, a test build. Only
+# by hand, from main:
+#   gh workflow run release.yml
+# It is built from the parent commit in parent.lock, not from the parent's newest.
+# The release gets the next free number of this month. Write what is new into
+# notes/releases/<that tag>.md first. All the steps are in the parent's
+# build-child.yml, and device/device.sh packs the source archives.
+# Nothing here signs a release or offers one to routers.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    uses: dtechterminal/DTTOS-wrt-main/.github/workflows/build-child.yml@main
+    permissions:
+      contents: write
+    with:
+      parent: lock

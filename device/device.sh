@@ -41,12 +41,17 @@ device_check_images() {
 }
 
 # What a release has beside the images: the kernel's .config, which tools/try-image.sh
-# asks for, and the licence of the WiFi chip's firmware, as mt76 has it.
+# asks for, the licence of the WiFi chip's firmware, as mt76 has it, and the source
+# archives, with those of the compiler and the C library (about 440 MB; not for a
+# build that is no release).
 device_bundle() {
 	local kernel ours=$DEVICE_DIR/files/usr/share/licenses/mediatek-firmware/LICENSE theirs
 	kernel=$(kernel_config) && cp "$kernel" "$1/kernel.config" || return 1
 	for theirs in "$OPENWRT_DIR"/build_dir/target-*/linux-"${TARGET/\//_}"/mt76-*/firmware/LICENSE; do
 		cmp "$theirs" "$ours" || return 1
 	done
-	cp "$ours" "$1/LICENSE.mediatek-firmware"
+	cp "$ours" "$1/LICENSE.mediatek-firmware" || return 1
+	case ${RELEASE:-} in v*) ;; *) return 0 ;; esac
+	"$DEVICE_DIR/../tools/release-sources.sh" --toolchain "$OPENWRT_DIR" \
+		"$1"/*-squashfs-rootfs.squashfs "$1/dttos-mt41p-$RELEASE-sources.tar"
 }
