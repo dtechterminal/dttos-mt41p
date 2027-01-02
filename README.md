@@ -457,7 +457,8 @@ generator next to stock's machine code in an emulator and compares. It needs the
 flash backup and the built kernel tree.
 
 `tools/release-sources.sh` packs the source archives that an image was built from into one file, to
-go next to it in the release. `tests/release-sources.sh` is its test.
+go next to it in the release. `tests/release-sources.sh` is its test. `device/device.sh` runs it for every
+release. The workflow `release` builds one on GitHub, a test build, when somebody starts it by hand.
 `device/pictures/make.sh` makes the pictures that the web UI shows here.
 
 `tools/stock-wifi.sh` keeps the stock firmware from loading its WiFi driver, or lets

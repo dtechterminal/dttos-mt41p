@@ -1,8 +1,10 @@
+> **A release that GitHub calls a pre-release is a test build.** It is not signed, nobody has run it on a router yet, and no router is offered it as an update.
+
 > **Before you install**
 >
-> - **Experimental, and tried on one single router**: a GX Group MT41P ("Moksha T41 PRO", hardware 1.0) with the stock firmware MayaOS `MT41P_V2.5`. Do not install it on a router that you need. Another hardware version can have other parts inside: the [install steps](https://github.com/dtechterminal/dttos-mt41p/blob/v2027.1.1/README.md#install) show how to compare yours.
+> - **Experimental, and tried on one single router**: a GX Group MT41P ("Moksha T41 PRO", hardware 1.0) with the stock firmware MayaOS `MT41P_V2.5`. Do not install it on a router that you need. Another hardware version can have other parts inside: the [install steps](https://github.com/dtechterminal/dttos-mt41p/blob/@TAG@/README.md#install) show how to compare yours.
 > - **It runs warm**: on that router the CPU had 71 °C idle, the WiFi chip 84 to 86 °C with both bands sending and 95 to 100 °C during fast downloads on 5 GHz. That one counts as critical from 110 °C, and the driver asks it to protect itself at 120 °C (read in the code, never seen). Nothing slows the CPU down or switches it off. Leave the router in the open. In two days as a WiFi access point the CPU had 68 to 72 °C.
-> - **Neither these files nor any build of this source has run on a router yet.** What is measured below was measured with the earlier releases. Since v2026.12.2 the web UI, the button scripts and the base of OpenWrt are newer, and the kernel is a new build of the same version. This build was checked on a PC only, without an emulated router: its files, the hardware NAT driver, the upgrade steps in a model with power cuts. An emulated router ran two builds from shortly before it, without a fault: one through starts, upgrades and power cuts, NAT and the LAN, the other through the first start. If you want what has run longest, take [v2026.12.2](https://github.com/dtechterminal/dttos-mt41p/releases/tag/v2026.12.2): a build of its source ran for two days as a WiFi access point, with seven devices.
+> - **Neither these files nor any build of this source has run on a router yet.** What is measured below was measured with the earlier releases. Since v2026.12.2 the web UI, the button scripts and the base of OpenWrt are newer, and the kernel is a new build of the same version. GitHub built these files, and only programs have checked them. v2027.1.1 was the last one of which more was tried on a PC: an emulated router ran two builds from shortly before it, without a fault. If you want what has run longest, take [v2026.12.2](https://github.com/dtechterminal/dttos-mt41p/releases/tag/v2026.12.2): a build of its source ran for two days as a WiFi access point, with seven devices.
 > - **The fibre and the phone socket do not work.** Take the fibre out, put the caps on, and leave it out whenever DTTOS runs or starts, also during restarts. Software holds the laser off, and nobody has measured whether that is enough.
 > - So the Internet has to come from another box, over a LAN socket. That was tried on a PC only.
 > - **You need a root shell (SSH) on the stock firmware, a complete backup of the flash, and a Linux PC** on a LAN cable. How to get the shell is not described here. Do not begin without the backup: nobody else's can replace yours, it holds your router's own calibration.
@@ -20,8 +22,8 @@ It stays in bank 2, and DTTOS does not write there.
 - **When a start is cut off in its first minute or so**, stock comes up. Seen on the router with a hard reset in place of the power cut, on a PC with the power cut, too.
 - **Not by itself**:
   - when the WiFi chip has frozen. If nothing answers for five minutes, pull the plug, wait half a minute, plug it in again;
-  - when your own settings lock you out, for example with a firewall rule. What to do then: "Settings that lock OpenWrt out" in [the way back](https://github.com/dtechterminal/dttos-mt41p/blob/v2027.1.1/notes/way-back.md#an-image-that-may-write-the-flash), tried on a PC only;
-  - when bank 2 is damaged. Then do not restart, and read [the way back](https://github.com/dtechterminal/dttos-mt41p/blob/v2027.1.1/notes/way-back.md) first.
+  - when your own settings lock you out, for example with a firewall rule. What to do then: "Settings that lock OpenWrt out" in [the way back](https://github.com/dtechterminal/dttos-mt41p/blob/@TAG@/notes/way-back.md#an-image-that-may-write-the-flash), tried on a PC only;
+  - when bank 2 is damaged. Then do not restart, and read [the way back](https://github.com/dtechterminal/dttos-mt41p/blob/@TAG@/notes/way-back.md) first.
 - **The stock firmware then has no WiFi.** The install sets the boot loader's variable `extra`, which keeps stock's WiFi driver out: that driver hangs when the WiFi chip has failed. To bring WiFi back, pull the plug for half a minute, then run `tools/stock-wifi.sh on` from the repository. Do that before a factory reset or an upgrade of the stock firmware.
 
 ### What works, and what does not
@@ -38,7 +40,7 @@ It stays in bank 2, and DTTOS does not write there.
 | **Take care** | the **WPS button** works now: after a press any device nearby can join for two minutes without the password, on networks with WPA2 or WPA2/WPA3. Who can touch the router can do that. Before, the button did nothing. Not tried on the router |
 | Does not work | fibre, phone, bridge mode |
 
-The whole list: [features and their state](https://github.com/dtechterminal/dttos-mt41p/blob/v2027.1.1/notes/parity.md).
+The whole list: [features and their state](https://github.com/dtechterminal/dttos-mt41p/blob/@TAG@/notes/parity.md).
 
 ### Which file is for what
 
@@ -51,12 +53,12 @@ The whole list: [features and their state](https://github.com/dtechterminal/dtto
 | `install.sh` | names the release for the updater. It installs nothing |
 | `LICENSE.mediatek-firmware` | the licence of the WiFi chip's firmware in the image |
 | `SHA256SUMS` | check sums of the files above. Compare them before you begin |
-| `SHA256SUMS.sig` | the signature of `SHA256SUMS` (Ed25519 and ML-DSA-65). The updater on the router checks it |
+| `SHA256SUMS.sig` | only with a release that is signed: the signature of `SHA256SUMS` (Ed25519 and ML-DSA-65). The updater on the router checks it |
 | `...-sources.tar` | the source archives that the build has downloaded. Not needed for the install |
 
-**First install:** the [steps in the README](https://github.com/dtechterminal/dttos-mt41p/blob/v2027.1.1/README.md#install), all of them, in that order.
+**First install:** the [steps in the README](https://github.com/dtechterminal/dttos-mt41p/blob/@TAG@/README.md#install), all of them, in that order.
 
-**Upgrade:** save a backup of the settings on your PC, take the cable of the box with the Internet out, keep a computer on the LAN, then use `sysupgrade` with the `sysupgrade.bin` file ([step 10](https://github.com/dtechterminal/dttos-mt41p/blob/v2027.1.1/README.md#10-upgrade)). The web UI offers a newer release, too, but that way was tried on a PC only. This release is signed: the router checks the signature, in the file `SHA256SUMS.sig`. It installs a release by itself only when you have switched that on, it is off at first. Do not pull the plug meanwhile. If the power does go, stock should come up: on the router it did after a hard reset in the middle of the upgrade, on a PC after a power cut at each of many moments. Then install again from stock: until that is done, stock's program for the fibre does not start.
+**Upgrade:** save a backup of the settings on your PC, take the cable of the box with the Internet out, keep a computer on the LAN, then use `sysupgrade` with the `sysupgrade.bin` file ([step 10](https://github.com/dtechterminal/dttos-mt41p/blob/@TAG@/README.md#10-upgrade)). The web UI offers a newer release, too, but that way was tried on a PC only. It offers only signed releases that are no test builds, and the router checks the signature, in the file `SHA256SUMS.sig`. It installs a release by itself only when you have switched that on, it is off at first. Do not pull the plug meanwhile. If the power does go, stock should come up: on the router it did after a hard reset in the middle of the upgrade, on a PC after a power cut at each of many moments. Then install again from stock: until that is done, stock's program for the fibre does not start.
 
 ### Source, licences and names
 
@@ -73,6 +75,6 @@ The source of these files is in the archive `...-sources.tar` (what the build ha
 
 DTTOS is GPL-2.0. Each package in the image has the licence of its project. The firmware of the WiFi chip is MediaTek's, unchanged from [mt76](https://github.com/openwrt/mt76), and not open source: its terms are in `LICENSE.mediatek-firmware`.
 
-**Some things go to other servers**: the names that your devices look up go to Cloudflare and Google (encrypted DNS), and the web UI loads pictures of your devices and the logo of your provider from Ubiquiti (`static.ui.com`). The [README](https://github.com/dtechterminal/dttos-mt41p/blob/v2027.1.1/README.md#what-goes-to-other-servers) has the list, and where to switch each off.
+**Some things go to other servers**: the names that your devices look up go to Cloudflare and Google (encrypted DNS), and the web UI loads pictures of your devices and the logo of your provider from Ubiquiti (`static.ui.com`). The [README](https://github.com/dtechterminal/dttos-mt41p/blob/@TAG@/README.md#what-goes-to-other-servers) has the list, and where to switch each off.
 
 The picture of the router in the web UI is GX Group's product picture, and the logo is GX Group's. They show which router is meant, and are not under DTTOS's licence. DTTOS is not affiliated with or endorsed by GX Group. OpenWrt is a registered trademark of Software Freedom Conservancy. UniFi and Ubiquiti are trademarks of Ubiquiti Inc. GX, Moksha, MayaOS, MediaTek, Airoha and all other names belong to their owners and are used only to say what is meant. DTTOS is not affiliated with or endorsed by any of them.
