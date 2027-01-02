@@ -76,6 +76,29 @@ the same configuration as before.
    `internet-over-fibre.md`), NPU (upload from WiFi without the CPU), phone port: drivers
    and a test script since 2026-12-28, not tried on the router, `phone.md`.
 
+## Counters of a line behind the hardware NAT
+
+Written 2027-01-02, patch 0041, not tried on the router. The EN7523's hardware NAT counts
+nothing. A socket counts every frame on its wire, the kernel those of the CPU: the
+difference went through the hardware. It is given to the VLAN and PPPoE devices on the
+socket when all hardware flows there use the same ones. In any other case nothing is
+guessed: the devices stand in `/sys/module/airoha_eth/parameters/uncounted`, 150 seconds
+longer than it lasts, and the pages say "Not known":
+
+- two VLANs on one socket, or a VLAN and untagged traffic, both in the hardware;
+- a VLAN on a socket that is also in a bridge, and every bridge: the switch forwards
+  between its sockets by itself.
+
+Internet without a VLAN and without PPPoE needs none of it: the socket's counter is right.
+
+Needs patch 0097 of the parent, so `parent.lock` has to move to a commit that has it in
+the same pull request. Test on the PC: `tests/true-counters.sh <parent>`.
+
+To prove on the router, with the owner's yes: the steps in the parent's
+`notes/true-counters.md`, but with the two VLANs on two sockets that are in no bridge.
+Above all whether this switch counts the 4 bytes of the checksum (a G-2425G's does). If
+not, the bytes of the line are 4 per frame too few.
+
 ## The hardware NAT test on the router
 
 Done on 2026-12-29 with one cable, all but the two cases that need the second one. The
