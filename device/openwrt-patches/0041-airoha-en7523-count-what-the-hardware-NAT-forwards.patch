@@ -1,0 +1,430 @@
+From e4b607d9604a430d5e45826905fe568c9ddb43c7 Mon Sep 17 00:00:00 2001
+From: dttos <dttos@localhost>
+Date: Sat, 2 Jan 2027 22:30:08 +0530
+Subject: [PATCH] airoha: en7523: count what the hardware NAT forwards
+
+The counters of a VLAN or PPPoE device on a LAN socket stood still while the
+hardware forwarded, and with them the dashboard's speed and usage. Only the clear
+case is counted; in any other the devices are named as not counted.
+
+Needs patch 0097 of the parent. Not tried on the router yet.
+---
+ ...a-en7523-count-what-the-PPE-forwards.patch | 406 ++++++++++++++++++
+ 1 file changed, 406 insertions(+)
+ create mode 100644 target/linux/airoha/patches-6.18/948-05-net-airoha-en7523-count-what-the-PPE-forwards.patch
+
+diff --git a/target/linux/airoha/patches-6.18/948-05-net-airoha-en7523-count-what-the-PPE-forwards.patch b/target/linux/airoha/patches-6.18/948-05-net-airoha-en7523-count-what-the-PPE-forwards.patch
+new file mode 100644
+index 0000000..e716256
+--- /dev/null
++++ b/target/linux/airoha/patches-6.18/948-05-net-airoha-en7523-count-what-the-PPE-forwards.patch
+@@ -0,0 +1,406 @@
++Subject: [PATCH] net: airoha: en7523: count what the PPE forwards
++
++The PPE of this chip has no counters, so a VLAN or PPPoE device on a switch port
++showed only what the CPU had handled. The port counts every frame on the wire
++and the kernel those of the CPU: the difference is what the hardware forwarded.
++It is added to the devices when all flows of the port use the same ones. Else
++it is given to nobody and the devices are named in the parameter "uncounted".
++
++Needs include/net/flow_path.h (generic 710).
++
++Not tried on the router yet. Measured on a G-2425G, whose switch is of the same
++kind: the port's byte counters include the 4 bytes of the checksum.
++
++---
++--- a/drivers/net/ethernet/airoha/airoha_eth.h
+++++ b/drivers/net/ethernet/airoha/airoha_eth.h
++@@ -583,6 +583,8 @@ struct airoha_flow_table_entry {
++ 	unsigned long cookie;
++ 
++ 	struct hlist_node wdma_node; /* EN7523: flow to a WiFi station */
+++	/* EN7523: the devices it comes in and goes out through */
+++	struct airoha_acct_chain *acct_in, *acct_out;
++ 
++ 	/* Must be last --ends in a flexible-array member. */
++ 	struct airoha_foe_entry data;
++--- a/drivers/net/ethernet/airoha/airoha_ppe_acct.h
+++++ b/drivers/net/ethernet/airoha/airoha_ppe_acct.h
++@@ -0,0 +1,238 @@
+++/* SPDX-License-Identifier: GPL-2.0-only */
+++/*
+++ * What the PPE of the EN7523 forwarded, for the devices above a switch port.
+++ *
+++ * This PPE has no counters. A switch port counts every frame on the wire, and
+++ * the kernel those that the CPU took from it or gave to it. The difference went
+++ * through the hardware. It belongs to the VLAN and PPPoE devices on the port
+++ * when all its flows use the same ones, and is added to their counters. In any
+++ * other case nobody can say whose it was: nothing is added then, and the
+++ * devices are named in /sys/module/airoha_eth/parameters/uncounted:
+++ *  - flows of the port use different devices (two VLANs, or a VLAN and none)
+++ *  - a bridge: the switch itself forwards between its ports as well
+++ *  - the port is not one of the switch
+++ *
+++ * Everything here runs under flow_offload_mutex. Included by airoha_ppe.c only.
+++ */
+++#ifndef AIROHA_PPE_ACCT_H
+++#define AIROHA_PPE_ACCT_H
+++
+++#define AIROHA_ACCT_INTERVAL	(HZ / 5)
+++/* So long a device stays in "uncounted": who counts asks once a minute. */
+++#define AIROHA_ACCT_REMEMBER	(150 * HZ)
+++
+++enum { AIROHA_ACCT_RX, AIROHA_ACCT_TX, AIROHA_ACCT_DIRS };
+++
+++struct airoha_acct_port {
+++	struct list_head node;		/* in airoha_acct_ports */
+++	struct list_head chains;
+++	u32 ifindex;
+++	/* the difference that is settled already */
+++	u32 packets[AIROHA_ACCT_DIRS];
+++	u32 bytes[AIROHA_ACCT_DIRS];
+++};
+++
+++/* the devices above a port that flows use */
+++struct airoha_acct_chain {
+++	struct list_head node;		/* in port->chains */
+++	struct airoha_acct_port *port;
+++	struct flow_path path;
+++	unsigned int flows;
+++	unsigned long missed;		/* jiffies, 0: everything was counted */
+++};
+++
+++static LIST_HEAD(airoha_acct_ports);
+++static void airoha_acct_work_fn(struct work_struct *work);
+++static DECLARE_DELAYED_WORK(airoha_acct_work, airoha_acct_work_fn);
+++
+++static bool airoha_acct_missed(const struct airoha_acct_chain *chain)
+++{
+++	return chain->missed &&
+++	       time_before(jiffies, chain->missed + AIROHA_ACCT_REMEMBER);
+++}
+++
+++/* Bytes on the wire besides the IP packet, without the checksum. */
+++static u32 airoha_acct_l2_len(const struct flow_path *path)
+++{
+++	return ETH_HLEN + path->vlans * VLAN_HLEN +
+++	       path->pppoe * PPPOE_SES_HLEN;
+++}
+++
+++/* Frames on the wire that the CPU did not see. Counts modulo 2^32: those of
+++ * the switch are 32 bits, and only what was added since the last time matters.
+++ *
+++ * The order hides frames that are under way between the two counters: they are
+++ * missing for a moment, which airoha_acct_settle() waits out, and never there
+++ * twice.
+++ */
+++static void airoha_acct_hidden(struct net_device *dev, u32 *packets, u32 *bytes)
+++{
+++	struct rtnl_link_stats64 wire = {}, cpu = {};
+++
+++	dev_fetch_sw_netstats(&cpu, dev->tstats);
+++	packets[AIROHA_ACCT_TX] = -(u32)cpu.tx_packets;
+++	bytes[AIROHA_ACCT_TX] = -(u32)cpu.tx_bytes;
+++
+++	dev_get_stats(dev, &wire);
+++
+++	memset(&cpu, 0, sizeof(cpu));
+++	dev_fetch_sw_netstats(&cpu, dev->tstats);
+++	packets[AIROHA_ACCT_RX] = (u32)wire.rx_packets - (u32)cpu.rx_packets;
+++	bytes[AIROHA_ACCT_RX] = (u32)wire.rx_bytes - (u32)cpu.rx_bytes -
+++				(u32)wire.rx_packets * ETH_FCS_LEN;
+++	packets[AIROHA_ACCT_TX] += (u32)wire.tx_packets;
+++	bytes[AIROHA_ACCT_TX] += (u32)wire.tx_bytes -
+++				 (u32)wire.tx_packets * ETH_FCS_LEN;
+++}
+++
+++static bool airoha_acct_countable(const struct net_device *dev,
+++				  const struct flow_path *path)
+++{
+++	struct net_device *upper;
+++	unsigned int i;
+++
+++	if (!dev || !dsa_user_dev_check(dev) || netif_is_bridge_port(dev) ||
+++	    path->cut)
+++		return false;
+++
+++	for (i = 0; i < path->num; i++) {
+++		upper = dev_get_by_index_rcu(&init_net, path->dev[i].ifindex);
+++		if (upper && netif_is_bridge_master(upper))
+++			return false;
+++	}
+++
+++	return true;
+++}
+++
+++/* Give what the hardware forwarded since the last time to the devices of the
+++ * one chain that used the port. Call it before the flows of a port change.
+++ */
+++static void airoha_acct_settle(struct airoha_acct_port *port)
+++{
+++	u32 packets[AIROHA_ACCT_DIRS] = {}, bytes[AIROHA_ACCT_DIRS] = {};
+++	struct airoha_acct_chain *chain, *only = NULL;
+++	struct net_device *dev;
+++	unsigned int dir, n = 0;
+++
+++	list_for_each_entry(chain, &port->chains, node) {
+++		if (chain->flows) {
+++			only = chain;
+++			n++;
+++		}
+++	}
+++
+++	local_bh_disable();
+++	rcu_read_lock();
+++
+++	dev = dev_get_by_index_rcu(&init_net, port->ifindex);
+++	if (dev && dsa_user_dev_check(dev))
+++		airoha_acct_hidden(dev, packets, bytes);
+++
+++	if (n != 1 || !airoha_acct_countable(dev, &only->path)) {
+++		list_for_each_entry(chain, &port->chains, node)
+++			if (chain->flows)
+++				chain->missed = jiffies ?: 1;
+++		memcpy(port->packets, packets, sizeof(packets));
+++		memcpy(port->bytes, bytes, sizeof(bytes));
+++		goto out;
+++	}
+++
+++	for (dir = 0; dir < AIROHA_ACCT_DIRS; dir++) {
+++		u32 p = packets[dir] - port->packets[dir];
+++		u32 b = bytes[dir] - port->bytes[dir];
+++		u32 l2 = p * airoha_acct_l2_len(&only->path);
+++
+++		/* frames under way: the counters meet again */
+++		if ((s32)p <= 0 || (s32)b <= 0)
+++			continue;
+++
+++		port->packets[dir] = packets[dir];
+++		port->bytes[dir] = bytes[dir];
+++		b = b > l2 ? b - l2 : 0;
+++		if (dir == AIROHA_ACCT_RX)
+++			flow_path_rx(&init_net, &only->path, p, b);
+++		else
+++			flow_path_tx(&init_net, &only->path, only->path.num,
+++				     p, b);
+++	}
+++out:
+++	rcu_read_unlock();
+++	local_bh_enable();
+++}
+++
+++/* One more flow through the devices of @path on the port @ifindex. NULL: no
+++ * memory.
+++ */
+++static struct airoha_acct_chain *airoha_acct_get(u32 ifindex,
+++						 const struct flow_path *path)
+++{
+++	struct airoha_acct_chain *chain;
+++	struct airoha_acct_port *port;
+++
+++	list_for_each_entry(port, &airoha_acct_ports, node)
+++		if (port->ifindex == ifindex)
+++			goto found;
+++
+++	port = kzalloc(sizeof(*port), GFP_KERNEL);
+++	if (!port)
+++		return NULL;
+++	port->ifindex = ifindex;
+++	INIT_LIST_HEAD(&port->chains);
+++	list_add_tail(&port->node, &airoha_acct_ports);
+++found:
+++	list_for_each_entry(chain, &port->chains, node)
+++		if (!memcmp(&chain->path, path, sizeof(*path)))
+++			goto add;
+++
+++	/* a port without a chain goes with the next round of the work */
+++	chain = kzalloc(sizeof(*chain), GFP_KERNEL);
+++	if (chain) {
+++		chain->port = port;
+++		chain->path = *path;
+++		list_add_tail(&chain->node, &port->chains);
+++	}
+++add:
+++	schedule_delayed_work(&airoha_acct_work, AIROHA_ACCT_INTERVAL);
+++	if (!chain)
+++		return NULL;
+++
+++	if (!chain->flows)
+++		airoha_acct_settle(port);
+++	chain->flows++;
+++
+++	return chain;
+++}
+++
+++/* One flow less. It is out of the hardware already. */
+++static void airoha_acct_put(struct airoha_acct_chain *chain)
+++{
+++	if (!chain)
+++		return;
+++
+++	if (chain->flows == 1)
+++		airoha_acct_settle(chain->port);
+++	chain->flows--;
+++}
+++
+++/* Settle all ports, and drop what nobody uses any more. */
+++static void airoha_acct_round(void)
+++{
+++	struct airoha_acct_chain *chain, *c;
+++	struct airoha_acct_port *port, *p;
+++
+++	list_for_each_entry_safe(port, p, &airoha_acct_ports, node) {
+++		airoha_acct_settle(port);
+++		list_for_each_entry_safe(chain, c, &port->chains, node) {
+++			if (chain->flows || airoha_acct_missed(chain))
+++				continue;
+++			list_del(&chain->node);
+++			kfree(chain);
+++		}
+++		if (list_empty(&port->chains)) {
+++			list_del(&port->node);
+++			kfree(port);
+++		}
+++	}
+++}
+++
+++#endif
++--- a/drivers/net/ethernet/airoha/airoha_ppe.c
+++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
++@@ -5,6 +5,7 @@
++  */
++ 
++ #include <linux/if_arp.h>
+++#include <linux/if_bridge.h>
++ #include <linux/if_pppox.h>
++ #include <linux/ip.h>
++ #include <linux/if_vlan.h>
++@@ -13,6 +14,8 @@
++ #include <linux/platform_device.h>
++ #include <linux/ppp_defs.h>
++ #include <linux/rhashtable.h>
+++#include <net/dsa.h>
+++#include <net/flow_path.h>
++ #include <net/ip.h>
++ #include <net/ipv6.h>
++ #include <net/pkt_cls.h>
++@@ -38,6 +41,54 @@ static bool airoha_ppe_pppoe_udp = true;
++ module_param_named(ppe_pppoe_udp, airoha_ppe_pppoe_udp, bool, 0644);
++ MODULE_PARM_DESC(ppe_pppoe_udp, "EN7523: hardware NAT also for UDP into PPPoE, on by default");
++ 
+++#include "airoha_ppe_acct.h"
+++
+++static void airoha_acct_work_fn(struct work_struct *work)
+++{
+++	guard(mutex)(&flow_offload_mutex);
+++
+++	airoha_acct_round();
+++	if (!list_empty(&airoha_acct_ports))
+++		schedule_delayed_work(&airoha_acct_work, AIROHA_ACCT_INTERVAL);
+++}
+++
+++/* The devices whose counters miss hardware traffic, or did a moment ago, one
+++ * per line (a name can come more than once).
+++ */
+++static int airoha_acct_uncounted(char *buf, const struct kernel_param *kp)
+++{
+++	struct airoha_acct_chain *chain;
+++	struct airoha_acct_port *port;
+++	struct net_device *dev;
+++	unsigned int i;
+++	int len = 0;
+++
+++	guard(mutex)(&flow_offload_mutex);
+++	guard(rcu)();
+++	list_for_each_entry(port, &airoha_acct_ports, node) {
+++		list_for_each_entry(chain, &port->chains, node) {
+++			if (!airoha_acct_missed(chain))
+++				continue;
+++			for (i = 0; i < chain->path.num; i++) {
+++				dev = dev_get_by_index_rcu(&init_net,
+++							   chain->path.dev[i].ifindex);
+++				if (dev)
+++					len += scnprintf(buf + len,
+++							 PAGE_SIZE - len,
+++							 "%s\n", dev->name);
+++			}
+++		}
+++	}
+++
+++	return len;
+++}
+++
+++static const struct kernel_param_ops airoha_acct_uncounted_ops = {
+++	.get = airoha_acct_uncounted,
+++};
+++module_param_cb(uncounted, &airoha_acct_uncounted_ops, NULL, 0444);
+++MODULE_PARM_DESC(uncounted, "EN7523: devices whose counters miss traffic that the PPE forwards (read-only)");
+++
++ static const struct rhashtable_params airoha_flow_table_params = {
++ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
++ 	.key_offset = offsetof(struct airoha_flow_table_entry, cookie),
++@@ -1840,14 +1891,21 @@ static int airoha_ppe_flow_offload_repla
++ 	struct airoha_foe_entry hwe;
++ 	int err, i, offload_type;
++ 	u16 addr_type = 0;
+++	u32 iif = 0;
++ 	bool to_wifi;
++ 
++ 	if (rhashtable_lookup_fast(&eth->flow_table, &f->cookie,
++ 				   airoha_flow_table_params))
++ 		return -EEXIST;
++ 
++-	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
+++	if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META)) {
+++		struct flow_match_meta match;
+++
+++		flow_rule_match_meta(rule, &match);
+++		iif = match.key->ingress_ifindex;
+++	} else {
++ 		return -EOPNOTSUPP;
+++	}
++ 
++ 	if (airoha_is(eth, en7523) && airoha_ppe_from_tunnel(rule))
++ 		return -EOPNOTSUPP;
++@@ -2044,6 +2102,16 @@ static int airoha_ppe_flow_offload_repla
++ 	if (to_wifi)
++ 		eth->ppe->wdma_used = true;
++ 
+++	/* before the hardware has the flow */
+++	if (airoha_is(eth, en7523) && f->path_in && f->path_out) {
+++		e->acct_in = airoha_acct_get(iif, f->path_in);
+++		e->acct_out = airoha_acct_get(odev->ifindex, f->path_out);
+++		if (!e->acct_in || !e->acct_out) {
+++			err = -ENOMEM;
+++			goto free_entry;
+++		}
+++	}
+++
++ 	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
++ 	if (err) {
++ 		dev_err(eth->dev, "Failed to commit PPE flow entry (err: %d)\n", err);
++@@ -2065,6 +2133,8 @@ static int airoha_ppe_flow_offload_repla
++ remove_foe_entry:
++ 	airoha_ppe_foe_flow_remove_entry(eth->ppe, e);
++ free_entry:
+++	airoha_acct_put(e->acct_in);
+++	airoha_acct_put(e->acct_out);
++ 	kfree(e);
++ 
++ 	return err;
++@@ -2077,6 +2147,8 @@ static void airoha_ppe_flow_free(struct
++ 	rhashtable_remove_fast(&eth->flow_table, &e->node,
++ 			       airoha_flow_table_params);
++ 	hlist_del_init(&e->wdma_node);
+++	airoha_acct_put(e->acct_in);
+++	airoha_acct_put(e->acct_out);
++ 	kfree(e);
++ }
++ 
++@@ -2764,6 +2836,7 @@ void airoha_ppe_deinit(struct airoha_eth
++ {
++ 	struct airoha_npu *npu;
++ 
+++	disable_delayed_work_sync(&airoha_acct_work);
++ 	mutex_lock(&flow_offload_mutex);
++ 
++ 	WRITE_ONCE(airoha_ppe_running, NULL);
+-- 
+2.56.1
+
